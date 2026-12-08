@@ -30,6 +30,7 @@ class ExtensionRepository(private val context: Context) {
 
   private val baseDir = File(context.filesDir, "user_extensions").apply { mkdirs() }
   private val registryFile = File(baseDir, "registry.json")
+  private val dynamicScriptsFile = File(baseDir, "dynamic_scripts.json")
   private val dynamicScripts = ConcurrentHashMap<String, MutableList<DynamicContentScriptEntry>>()
 
   private val _extensions = MutableStateFlow<List<InstalledExtension>>(emptyList())
@@ -37,6 +38,7 @@ class ExtensionRepository(private val context: Context) {
 
   init {
     loadRegistry()
+    loadDynamicScripts()
   }
 
   private fun loadRegistry() {
@@ -307,6 +309,7 @@ class ExtensionRepository(private val context: Context) {
 
   fun removeExtension(id: String) {
     dynamicScripts.remove(id)
+    saveDynamicScripts()
     val target = _extensions.value.firstOrNull { it.id == id }
     val updated = _extensions.value.filterNot { it.id == id }
     _extensions.value = updated
@@ -332,8 +335,8 @@ class ExtensionRepository(private val context: Context) {
             cssFiles = jsonToList(obj.optJSONArray("css")).map { it.removePrefix("./") },
             runAt = obj.optString("runAt", "document_idle"),
             allFrames = obj.optBoolean("allFrames", false),
-            includeGlobs = emptyList(),
-            excludeGlobs = emptyList(),
+            includeGlobs = jsonToList(obj.optJSONArray("includeGlobs")),
+            excludeGlobs = jsonToList(obj.optJSONArray("excludeGlobs")),
             world = obj.optString("world", "ISOLATED"),
           )
         list.add(
@@ -345,6 +348,7 @@ class ExtensionRepository(private val context: Context) {
         )
       }
     }
+    saveDynamicScripts()
   }
 
   fun getRegisteredContentScripts(extId: String, filterJson: String?): String {
@@ -367,6 +371,8 @@ class ExtensionRepository(private val context: Context) {
             put("css", JSONArray(entry.rule.cssFiles))
             put("runAt", entry.rule.runAt)
             put("allFrames", entry.rule.allFrames)
+            put("includeGlobs", JSONArray(entry.rule.includeGlobs))
+            put("excludeGlobs", JSONArray(entry.rule.excludeGlobs))
             put("world", entry.rule.world)
             put("persistAcrossSessions", entry.persistAcrossSessions)
           }
@@ -389,6 +395,76 @@ class ExtensionRepository(private val context: Context) {
       } else {
         list.removeAll { it.id in filterIds }
       }
+    }
+    saveDynamicScripts()
+  }
+
+  private fun loadDynamicScripts() {
+    if (!dynamicScriptsFile.exists()) return
+    runCatching {
+      val root = JSONObject(dynamicScriptsFile.readText(Charsets.UTF_8))
+      val it = root.keys()
+      while (it.hasNext()) {
+        val extId = it.next()
+        val arr = root.optJSONArray(extId) ?: continue
+        val entries = mutableListOf<DynamicContentScriptEntry>()
+        for (i in 0 until arr.length()) {
+          val obj = arr.optJSONObject(i) ?: continue
+          val id = obj.optString("id").ifBlank { "dyn_$i" }
+          val rule =
+            ContentScriptRule(
+              matches = jsonToList(obj.optJSONArray("matches")),
+              excludeMatches = jsonToList(obj.optJSONArray("excludeMatches")),
+              jsFiles = jsonToList(obj.optJSONArray("js")),
+              cssFiles = jsonToList(obj.optJSONArray("css")),
+              runAt = obj.optString("runAt", "document_idle"),
+              allFrames = obj.optBoolean("allFrames", false),
+              includeGlobs = jsonToList(obj.optJSONArray("includeGlobs")),
+              excludeGlobs = jsonToList(obj.optJSONArray("excludeGlobs")),
+              world = obj.optString("world", "ISOLATED"),
+            )
+          entries.add(
+            DynamicContentScriptEntry(
+              id = id,
+              rule = rule,
+              persistAcrossSessions = obj.optBoolean("persistAcrossSessions", true),
+            )
+          )
+        }
+        if (entries.isNotEmpty()) {
+          dynamicScripts[extId] = entries
+        }
+      }
+    }
+  }
+
+  private fun saveDynamicScripts() {
+    runCatching {
+      val root = JSONObject()
+      for ((extId, list) in dynamicScripts) {
+        val arr = JSONArray()
+        synchronized(list) {
+          for (entry in list) {
+            arr.put(
+              JSONObject().apply {
+                put("id", entry.id)
+                put("matches", JSONArray(entry.rule.matches))
+                put("excludeMatches", JSONArray(entry.rule.excludeMatches))
+                put("js", JSONArray(entry.rule.jsFiles))
+                put("css", JSONArray(entry.rule.cssFiles))
+                put("runAt", entry.rule.runAt)
+                put("allFrames", entry.rule.allFrames)
+                put("includeGlobs", JSONArray(entry.rule.includeGlobs))
+                put("excludeGlobs", JSONArray(entry.rule.excludeGlobs))
+                put("world", entry.rule.world)
+                put("persistAcrossSessions", entry.persistAcrossSessions)
+              }
+            )
+          }
+        }
+        if (arr.length() > 0) root.put(extId, arr)
+      }
+      dynamicScriptsFile.writeText(root.toString(), Charsets.UTF_8)
     }
   }
 
@@ -444,7 +520,7 @@ class ExtensionRepository(private val context: Context) {
       val allRules = ext.contentScripts + dynRules
       for (rule in allRules) {
         val isExplicitCaptchaRule =
-          rule.matches.any { m ->
+          (rule.matches + rule.includeGlobs).any { m ->
             m.contains("recaptcha", ignoreCase = true) ||
               m.contains("hcaptcha", ignoreCase = true) ||
               m.contains("challenges.cloudflare", ignoreCase = true)
@@ -546,24 +622,32 @@ class ExtensionRepository(private val context: Context) {
 
     fun matchesWithCaptchaAliases(pattern: String, url: String): Boolean {
       if (matchGlobPattern(pattern, url)) return true
-      val candidates = mutableListOf<String>()
-      if (pattern.contains("/recaptcha/api2", ignoreCase = true)) {
-        candidates.add(pattern.replace("/recaptcha/api2", "/recaptcha/enterprise", ignoreCase = true))
-      } else if (pattern.contains("/recaptcha/enterprise", ignoreCase = true)) {
-        candidates.add(pattern.replace("/recaptcha/enterprise", "/recaptcha/api2", ignoreCase = true))
-      }
-      if (pattern.contains("google.com", ignoreCase = true) && pattern.contains("recaptcha", ignoreCase = true)) {
-        val swapped = pattern.replace("www.google.com", "recaptcha.net", ignoreCase = true)
-          .replace("*.google.com", "*.recaptcha.net", ignoreCase = true)
-          .replace("google.com", "recaptcha.net", ignoreCase = true)
-        candidates.add(swapped)
-        if (swapped.contains("/recaptcha/api2", ignoreCase = true)) {
-          candidates.add(swapped.replace("/recaptcha/api2", "/recaptcha/enterprise", ignoreCase = true))
+      val candidates = LinkedHashSet<String>()
+      fun expandPath(p: String) {
+        candidates.add(p)
+        if (p.contains("/recaptcha/api2", ignoreCase = true)) {
+          candidates.add(p.replace("/recaptcha/api2", "/recaptcha/enterprise", ignoreCase = true))
+        } else if (p.contains("/recaptcha/enterprise", ignoreCase = true)) {
+          candidates.add(p.replace("/recaptcha/enterprise", "/recaptcha/api2", ignoreCase = true))
         }
-      } else if (pattern.contains("recaptcha.net", ignoreCase = true)) {
-        val swapped = pattern.replace("recaptcha.net", "google.com", ignoreCase = true)
-        candidates.add(swapped)
-        candidates.add(pattern.replace("recaptcha.net", "*.google.com", ignoreCase = true))
+      }
+      expandPath(pattern)
+
+      val lower = pattern.lowercase()
+      val hasGoogleRecaptcha = lower.contains("google.com") && lower.contains("recaptcha")
+      val hasRecaptchaNet = lower.contains("recaptcha.net")
+      if (hasGoogleRecaptcha || hasRecaptchaNet) {
+        val hostVariants = listOf("www.google.com", "*.google.com", "google.com", "www.recaptcha.net", "*.recaptcha.net", "recaptcha.net")
+        val schemeSep = pattern.indexOf("://")
+        if (schemeSep > 0) {
+          val scheme = pattern.substring(0, schemeSep)
+          val rest = pattern.substring(schemeSep + 3)
+          val slashIdx = rest.indexOf('/')
+          val path = if (slashIdx >= 0) rest.substring(slashIdx) else "/*"
+          for (hv in hostVariants) {
+            expandPath("$scheme://$hv$path")
+          }
+        }
       }
       return candidates.any { matchGlobPattern(it, url) }
     }

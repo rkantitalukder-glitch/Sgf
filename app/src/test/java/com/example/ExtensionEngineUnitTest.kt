@@ -35,6 +35,18 @@ class ExtensionEngineUnitTest {
     )
     assertTrue(
       ExtensionRepository.matchesWithCaptchaAliases(
+        "*://www.recaptcha.net/recaptcha/api2/*",
+        "https://www.google.com/recaptcha/enterprise/anchor?k=abc",
+      )
+    )
+    assertTrue(
+      ExtensionRepository.matchesWithCaptchaAliases(
+        "https://google.com/recaptcha/*",
+        "https://www.google.com/recaptcha/enterprise/bframe?hl=en",
+      )
+    )
+    assertTrue(
+      ExtensionRepository.matchesWithCaptchaAliases(
         "*://*.hcaptcha.com/*",
         "https://newassets.hcaptcha.com/captcha/v1/hcaptcha.html",
       )
@@ -96,6 +108,11 @@ class ExtensionEngineUnitTest {
     assertTrue(ExtensionInjectionHelper.looksLikeEsModule("const u = new URL('m.wasm', import.meta.url);"))
     assertFalse(ExtensionInjectionHelper.looksLikeEsModule("(function(){ console.log('classic'); })();"))
     assertFalse(ExtensionInjectionHelper.looksLikeEsModule("async function load(){ return import('./chunk.js'); }"))
+    assertFalse(
+      ExtensionInjectionHelper.looksLikeEsModule(
+        """var msg = "import.meta.url"; /* export default 1 */ var a = 'import x from "y"';"""
+      )
+    )
   }
 
   @Test
