@@ -523,7 +523,10 @@ class ExtensionRepository(private val context: Context) {
           (rule.matches + rule.includeGlobs).any { m ->
             m.contains("recaptcha", ignoreCase = true) ||
               m.contains("hcaptcha", ignoreCase = true) ||
-              m.contains("challenges.cloudflare", ignoreCase = true)
+              m.contains("challenges.cloudflare", ignoreCase = true) ||
+              m.contains("/anchor", ignoreCase = true) ||
+              m.contains("/bframe", ignoreCase = true) ||
+              m.contains("captcha", ignoreCase = true)
           }
         if (requireAllFrames && !rule.allFrames && !isExplicitCaptchaRule) continue
         if (runAtFilter != null && !matchesRunAt(rule.runAt, runAtFilter)) continue
@@ -625,10 +628,10 @@ class ExtensionRepository(private val context: Context) {
       val candidates = LinkedHashSet<String>()
       fun expandPath(p: String) {
         candidates.add(p)
-        if (p.contains("/recaptcha/api2", ignoreCase = true)) {
-          candidates.add(p.replace("/recaptcha/api2", "/recaptcha/enterprise", ignoreCase = true))
-        } else if (p.contains("/recaptcha/enterprise", ignoreCase = true)) {
-          candidates.add(p.replace("/recaptcha/enterprise", "/recaptcha/api2", ignoreCase = true))
+        if (p.contains("recaptcha/api2", ignoreCase = true)) {
+          candidates.add(p.replace("recaptcha/api2", "recaptcha/enterprise", ignoreCase = true))
+        } else if (p.contains("recaptcha/enterprise", ignoreCase = true)) {
+          candidates.add(p.replace("recaptcha/enterprise", "recaptcha/api2", ignoreCase = true))
         }
       }
       expandPath(pattern)
@@ -657,10 +660,10 @@ class ExtensionRepository(private val context: Context) {
       val candidates = LinkedHashSet<String>()
       fun expandGlob(g: String) {
         candidates.add(g)
-        if (g.contains("/recaptcha/api2", ignoreCase = true)) {
-          candidates.add(g.replace("/recaptcha/api2", "/recaptcha/enterprise", ignoreCase = true))
-        } else if (g.contains("/recaptcha/enterprise", ignoreCase = true)) {
-          candidates.add(g.replace("/recaptcha/enterprise", "/recaptcha/api2", ignoreCase = true))
+        if (g.contains("recaptcha/api2", ignoreCase = true)) {
+          candidates.add(g.replace("recaptcha/api2", "recaptcha/enterprise", ignoreCase = true))
+        } else if (g.contains("recaptcha/enterprise", ignoreCase = true)) {
+          candidates.add(g.replace("recaptcha/enterprise", "recaptcha/api2", ignoreCase = true))
         }
       }
       expandGlob(glob)

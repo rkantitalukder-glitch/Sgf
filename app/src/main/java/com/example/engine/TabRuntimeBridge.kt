@@ -152,6 +152,10 @@ class TabRuntimeBridge(
     extHelper.onExtensionLog = { slotIdx, msg ->
       appendLog(if (slotIdx in 0 until TAB_COUNT) slotIdx else 0, msg)
     }
+    extHelper.cookieProvider = { slotIdx, url ->
+      if (url.isNotBlank()) runCatching { getSlotCookieManager(slotIdx).getCookie(url).orEmpty() }.getOrDefault("")
+      else ""
+    }
   }
 
   fun getPageContainer(slotIndex: Int): FrameLayout = pageContainers[slotIndex]
@@ -178,6 +182,7 @@ class TabRuntimeBridge(
     }
   }
 
+  @Synchronized
   private fun getSlotProfile(slotIndex: Int): Profile? {
     if (profiles[slotIndex] != null) return profiles[slotIndex]
     if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
@@ -296,6 +301,11 @@ class TabRuntimeBridge(
             ): Boolean {
               val url = request.url?.toString().orEmpty()
               val lower = url.lowercase(Locale.US)
+              val resolvedExtUrl = extHelper.resolveExtensionNavigationUrl(url)
+              if (resolvedExtUrl != null) {
+                view.loadUrl(resolvedExtUrl)
+                return true
+              }
               if (
                 lower.startsWith("http://") ||
                   lower.startsWith("https://") ||
@@ -375,6 +385,7 @@ class TabRuntimeBridge(
               }
               dispatchTabUpdated(slotIndex, activeTabIds[slotIndex], "complete", safeUrl)
               if (safeUrl.startsWith("http")) {
+                extHelper.injectMatchingScripts(view, safeUrl, "document_start", slotIndex)
                 extHelper.injectMatchingScripts(view, safeUrl, "document_idle", slotIndex)
                 injectSaveLoginDismissHelper(view, safeUrl)
               }

@@ -85,12 +85,53 @@ class ExtensionEngineUnitTest {
         "https://www.recaptcha.net/recaptcha/enterprise/bframe?hl=en",
       )
     )
+    assertTrue(
+      ExtensionRepository.matchesGlobWithCaptchaAliases(
+        "*recaptcha/api2/bframe*",
+        "https://www.google.com/recaptcha/enterprise/bframe?hl=en",
+      )
+    )
     assertFalse(
       ExtensionRepository.matchesGlobWithCaptchaAliases(
         "*://*/recaptcha/api2/anchor*",
         "https://auth.meta.com/checkpoints/",
       )
     )
+  }
+
+  @Test
+  fun extractExtUrlTarget_parses_extension_schemes_and_ignores_web_urls() {
+    assertEquals(
+      "abc123" to "js/solver.js",
+      ExtensionInjectionHelper.extractExtUrlTarget("https://ext-abc123.local/js/solver.js?v=1"),
+    )
+    assertEquals(
+      "ext999" to "models/model.onnx",
+      ExtensionInjectionHelper.extractExtUrlTarget("chrome-extension://ext999/models/model.onnx#frag"),
+    )
+    assertEquals(
+      "ext777" to "worker.js",
+      ExtensionInjectionHelper.extractExtUrlTarget("moz-extension://ext777/worker.js"),
+    )
+    assertEquals(
+      null,
+      ExtensionInjectionHelper.extractExtUrlTarget("https://www.google.com/recaptcha/enterprise/bframe"),
+    )
+  }
+
+  @Test
+  fun resolveSlotFromTabId_maps_all_four_tabs_accurately() {
+    assertEquals(0, ExtensionInjectionHelper.resolveSlotFromTabId(1000))
+    assertEquals(1, ExtensionInjectionHelper.resolveSlotFromTabId(1001))
+    assertEquals(2, ExtensionInjectionHelper.resolveSlotFromTabId(1002))
+    assertEquals(3, ExtensionInjectionHelper.resolveSlotFromTabId(1003))
+    assertEquals(0, ExtensionInjectionHelper.resolveSlotFromTabId(1000))
+    assertEquals(1, ExtensionInjectionHelper.resolveSlotFromTabId(1100))
+    assertEquals(2, ExtensionInjectionHelper.resolveSlotFromTabId(1200))
+    assertEquals(3, ExtensionInjectionHelper.resolveSlotFromTabId(1300))
+    assertEquals(0, ExtensionInjectionHelper.resolveSlotFromTabId(0))
+    assertEquals(3, ExtensionInjectionHelper.resolveSlotFromTabId(3))
+    assertEquals(null, ExtensionInjectionHelper.resolveSlotFromTabId(-1))
   }
 
   @Test

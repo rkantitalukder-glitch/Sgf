@@ -102,6 +102,39 @@ class ExtensionInjectionHelper(
       val absHash = if (hash == Int.MIN_VALUE) 0 else kotlin.math.abs(hash)
       return (absHash % 900000) + 100
     }
+
+    fun extractExtUrlTarget(urlString: String): Pair<String, String>? {
+      val s = urlString.trim()
+      if (s.isEmpty()) return null
+      val withoutHash = s.substringBefore('#')
+      val withoutQuery = withoutHash.substringBefore('?')
+      val schemeEnd = withoutQuery.indexOf("://")
+      if (schemeEnd <= 0) return null
+      val scheme = withoutQuery.substring(0, schemeEnd).lowercase(Locale.US)
+      val rest = withoutQuery.substring(schemeEnd + 3)
+      val slashIdx = rest.indexOf('/')
+      val host = (if (slashIdx >= 0) rest.substring(0, slashIdx) else rest).lowercase(Locale.US)
+      val relPath = (if (slashIdx >= 0) rest.substring(slashIdx + 1) else "").trimStart('/').removePrefix("./")
+      return when {
+        (scheme == "https" || scheme == "http") && host.startsWith("ext-") && host.endsWith(".local") -> {
+          val extId = host.removePrefix("ext-").removeSuffix(".local")
+          if (extId.isNotBlank() && relPath.isNotBlank()) extId to relPath else null
+        }
+        scheme == "chrome-extension" || scheme == "moz-extension" -> {
+          if (host.isNotBlank() && relPath.isNotBlank()) host to relPath else null
+        }
+        else -> null
+      }
+    }
+
+    fun resolveSlotFromTabId(tabId: Int): Int? =
+      when {
+        tabId in 1000..1003 -> tabId - 1000
+        tabId >= 1000 && (tabId - 1000) % 100 == 0 && (tabId - 1000) / 100 in 0..3 -> (tabId - 1000) / 100
+        tabId >= 1000 -> (tabId - 1000) % 4
+        tabId in 0..3 -> tabId
+        else -> null
+      }
   }
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -137,6 +170,7 @@ class ExtensionInjectionHelper(
     val a: String,
     val b: String,
     val c: String,
+    val createdAt: Long = System.currentTimeMillis(),
   )
 
   private val slotFrames = Array(4) { ConcurrentHashMap<Int, SubframeMeta>() }
@@ -174,6 +208,36 @@ class ExtensionInjectionHelper(
   private val activeTabPortIds = ConcurrentHashMap<String, Int>() // portId -> slotIndex
 
   var onExtensionLog: ((slotIndex: Int, message: String) -> Unit)? = null
+  var cookieProvider: ((slotIndex: Int, url: String) -> String)? = null
+
+  private fun resolveInstalledExtension(extId: String, relPath: String): InstalledExtension? {
+    val all = extensionRepo.extensions.value
+    all.firstOrNull { it.id.equals(extId, ignoreCase = true) }?.let { return it }
+    if (relPath.isNotBlank()) {
+      for (ext in all) {
+        if (ext.enabled && extensionRepo.readExtensionBytes(ext, relPath) != null) {
+          return ext
+        }
+      }
+    }
+    return null
+  }
+
+  fun resolveExtensionNavigationUrl(urlString: String): String? {
+    val trimmed = urlString.trim()
+    val lower = trimmed.lowercase(Locale.US)
+    if (!lower.startsWith("chrome-extension://") && !lower.startsWith("moz-extension://")) return null
+    val target = extractExtUrlTarget(trimmed) ?: return null
+    val resolvedExt = resolveInstalledExtension(target.first, target.second) ?: return null
+    val rawAfterHost = trimmed.substringAfter("://").substringAfter("/", "")
+    val qIdx = rawAfterHost.indexOf('?')
+    val hIdx = rawAfterHost.indexOf('#')
+    val splitIdx = listOf(qIdx, hIdx).filter { it >= 0 }.minOrNull()
+    val pathPart = if (splitIdx != null) rawAfterHost.substring(0, splitIdx) else rawAfterHost
+    val tail = if (splitIdx != null) rawAfterHost.substring(splitIdx) else ""
+    val cleanPath = Uri.decode(pathPart).trimStart('/').removePrefix("./")
+    return "https://ext-${resolvedExt.id}.local/$cleanPath$tail"
+  }
 
   fun getBackgroundContainer(): FrameLayout = bgContainer
 
@@ -377,7 +441,7 @@ class ExtensionInjectionHelper(
           }
 
         wv.loadDataWithBaseURL(baseUrl, html, "text/html", "UTF-8", null)
-        onExtensionLog?.invoke(0, "[Ext:${ext.name}] Background runtime started")
+        onExtensionLog?.invoke(resolveActiveSlot(), "[Ext:${ext.name}] Background runtime started")
       }
     }
   }
@@ -416,7 +480,7 @@ class ExtensionInjectionHelper(
           override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
             if (consoleMessage.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
               onExtensionLog?.invoke(
-                0,
+                resolveActiveSlot(),
                 "[Ext:${ext.name}] ${consoleMessage.message()} (line ${consoleMessage.lineNumber()})",
               )
             }
@@ -429,7 +493,8 @@ class ExtensionInjectionHelper(
             view: WebView,
             request: WebResourceRequest,
           ): WebResourceResponse? {
-            return maybeInterceptExtensionResource(request)
+            maybeInterceptExtensionResource(request)?.let { return it }
+            return maybeInterceptExtContextExternalRequest(request)
           }
 
           override fun onPageFinished(view: WebView, url: String?) {
@@ -441,7 +506,7 @@ class ExtensionInjectionHelper(
                     bgReadyFlags[ext.id] = true
                     flushPendingBgMessages(ext.id)
                     flushPendingBgPorts(ext.id)
-                    onExtensionLog?.invoke(0, "[Ext:${ext.name}] Background ready")
+                    onExtensionLog?.invoke(resolveActiveSlot(), "[Ext:${ext.name}] Background ready")
                   }
                 },
                 80L,
@@ -464,7 +529,7 @@ class ExtensionInjectionHelper(
             detail: RenderProcessGoneDetail,
           ): Boolean {
             onExtensionLog?.invoke(
-              0,
+              resolveActiveSlot(),
               "[Ext:${ext.name}] Background worker renderer restarted (didCrash=${detail.didCrash()})",
             )
             bgContainer.post {
@@ -491,7 +556,11 @@ class ExtensionInjectionHelper(
     bgContainer.post {
       closeOffscreenWebView(extId)
       runCatching {
-        val cleanRel = Uri.decode(relUrl.substringAfter("ext-$extId.local/", relUrl)).trimStart('/').removePrefix("./")
+        val cleanRel =
+          extractExtUrlTarget(relUrl)?.second?.let { Uri.decode(it) }
+            ?: Uri.decode(
+              relUrl.substringAfter("ext-$extId.local/", relUrl).substringBefore('?').substringBefore('#'),
+            ).trimStart('/').removePrefix("./")
         val rawHtml =
           extensionRepo.readExtensionFile(ext, cleanRel).orEmpty()
             .replace(
@@ -513,7 +582,7 @@ class ExtensionInjectionHelper(
         offscreenWebViews[extId] = offWv
         bgContainer.addView(offWv, FrameLayout.LayoutParams(1, 1))
         offWv.loadDataWithBaseURL("https://ext-$extId.local/$cleanRel", patched, "text/html", "UTF-8", null)
-        onExtensionLog?.invoke(0, "[Ext:${ext.name}] Offscreen document loaded ($cleanRel)")
+        onExtensionLog?.invoke(resolveActiveSlot(), "[Ext:${ext.name}] Offscreen document loaded ($cleanRel)")
       }
     }
   }
@@ -531,55 +600,246 @@ class ExtensionInjectionHelper(
     }
   }
 
+  private fun maybeInterceptExtContextExternalRequest(request: WebResourceRequest): WebResourceResponse? {
+    if (!request.method.equals("GET", ignoreCase = true)) return null
+    val url = request.url?.toString().orEmpty()
+    if (!url.startsWith("http://") && !url.startsWith("https://")) return null
+    if (extractExtUrlTarget(url) != null) return null
+    val origin = request.requestHeaders["Origin"] ?: request.requestHeaders["origin"] ?: ""
+    if (!origin.lowercase(Locale.US).startsWith("https://ext-")) return null
+
+    return runCatching {
+      val slotIdx = resolveActiveSlot()
+      val hMap = mutableMapOf<String, String>()
+      for ((k, v) in request.requestHeaders) {
+        if (!k.equals("Accept-Encoding", ignoreCase = true) && !k.equals("Host", ignoreCase = true)) {
+          hMap[k] = v
+        }
+      }
+      if (hMap.keys.none { it.equals("Cookie", ignoreCase = true) }) {
+        val ck = cookieProvider?.invoke(slotIdx, url).orEmpty()
+        if (ck.isNotBlank()) hMap["Cookie"] = ck
+      }
+      if (hMap.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+        slotUserAgents.getOrNull(slotIdx)?.takeIf { it.isNotBlank() }?.let { hMap["User-Agent"] = it }
+      }
+      val resp = NativeHttpClient.execute(url, "GET", hMap, "")
+      val ct = resp.headers["content-type"] ?: "application/octet-stream"
+      val mime = ct.substringBefore(';').trim().ifBlank { "application/octet-stream" }
+      val enc = if (mime.startsWith("text/") || mime.contains("javascript") || mime.contains("json")) "UTF-8" else null
+      val corsHdrs =
+        mapOf(
+          "Access-Control-Allow-Origin" to origin,
+          "Access-Control-Allow-Credentials" to "true",
+          "Access-Control-Expose-Headers" to "*",
+          "Cross-Origin-Resource-Policy" to "cross-origin",
+          "Content-Length" to resp.bodyBytes.size.toString(),
+          "Vary" to "Origin",
+        )
+      WebResourceResponse(
+        mime,
+        enc,
+        if (resp.status in 200..599) resp.status else 200,
+        resp.statusText.ifBlank { "OK" },
+        corsHdrs,
+        ByteArrayInputStream(resp.bodyBytes),
+      )
+    }.getOrNull()
+  }
+
+  private fun buildSameOriginWorkerPreamble(extId: String): String {
+    val origin = "https://ext-$extId.local"
+    return """
+      (function(){
+        if (self.__metaExtWorkerInit) return;
+        self.__metaExtWorkerInit = true;
+        self.__EXT_ID = ${JSONObject.quote(extId)};
+        self.__EXT_ORIGIN = ${JSONObject.quote(origin)};
+        var _norm = function(u) {
+          var s = String(u || '');
+          return s.replace(/^(?:chrome|moz)-extension:\/\/[^/]+\//i, self.__EXT_ORIGIN + '/');
+        };
+        self.chrome = self.chrome || {
+          runtime: {
+            id: self.__EXT_ID,
+            getURL: function(p){ return self.__EXT_ORIGIN + '/' + String(p || '').replace(/^(?:\.?\/)+/, ''); }
+          }
+        };
+        self.browser = self.browser || self.chrome;
+        var _bridgePort = null;
+        var _bridgeQueue = [];
+        var _pendingBridge = {};
+        var _bseq = 1;
+        var _flushQ = function() {
+          if (!_bridgePort) return;
+          while (_bridgeQueue.length) {
+            try { _bridgePort.postMessage(_bridgeQueue.shift()); } catch(_){ break; }
+          }
+        };
+        self.addEventListener('message', function(ev) {
+          if (ev && ev.data && ev.data.__metaExtInitPort && ev.ports && ev.ports[0]) {
+            _bridgePort = ev.ports[0];
+            _bridgePort.onmessage = function(m) {
+              var md = m && m.data;
+              if (!md || !md.__metaExtWorkerFetchRes) return;
+              var cb = _pendingBridge[md.reqId];
+              if (!cb) return;
+              delete _pendingBridge[md.reqId];
+              if (md.ok) cb.resolve(md.data);
+              else cb.reject(new Error(md.error || 'Worker fetch failed'));
+            };
+            _flushQ();
+            if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+          }
+        });
+        var _u8FromB64 = function(b64) {
+          if (!b64) return new Uint8Array(0);
+          var bin = atob(b64);
+          var a = new Uint8Array(bin.length);
+          for (var i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
+          return a;
+        };
+        var _u8ToB64 = function(u8) {
+          var p = [];
+          for (var i = 0; i < u8.length; i += 0x8000) p.push(String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)));
+          return btoa(p.join(''));
+        };
+        var _bridgeFetch = function(u, ini, extId, extRel) {
+          return new Promise(function(resolve, reject) {
+            var reqId = 'wb_' + (_bseq++);
+            _pendingBridge[reqId] = {
+              resolve: function(d) {
+                try {
+                  var bytes = _u8FromB64(d.bodyBase64 || '');
+                  var hdrs = new Headers();
+                  if (d.headers) Object.keys(d.headers).forEach(function(k){ try { hdrs.append(k, String(d.headers[k])); } catch(_){} });
+                  if (!hdrs.has('content-type') && d.contentType) hdrs.set('content-type', d.contentType);
+                  var ns = (d.status === 204 || d.status === 205 || d.status === 304);
+                  resolve(new Response(ns ? null : bytes, { status: d.status || 200, statusText: d.statusText || 'OK', headers: hdrs }));
+                } catch(e) { reject(e); }
+              },
+              reject: reject
+            };
+            var hdrObj = {};
+            if (ini && ini.headers) {
+              if (typeof Headers !== 'undefined' && ini.headers instanceof Headers) ini.headers.forEach(function(v, k){ hdrObj[k] = v; });
+              else if (typeof ini.headers === 'object') Object.assign(hdrObj, ini.headers);
+            }
+            var sendReq = function(bt, bb) {
+              var msg = { __metaExtWorkerFetchReq: true, reqId: reqId, url: u, method: (ini && ini.method) || 'GET', headersObj: hdrObj, bodyText: bt, bodyBase64: bb, extId: extId || '', extRel: extRel || '' };
+              if (_bridgePort) _bridgePort.postMessage(msg);
+              else _bridgeQueue.push(msg);
+            };
+            var b = ini && ini.body;
+            if (b === undefined || b === null) sendReq('', '');
+            else if (typeof b === 'string') sendReq(b, '');
+            else if (b instanceof ArrayBuffer) sendReq('', _u8ToB64(new Uint8Array(b)));
+            else if (ArrayBuffer.isView(b)) sendReq('', _u8ToB64(new Uint8Array(b.buffer, b.byteOffset, b.byteLength)));
+            else if (typeof Blob !== 'undefined' && b instanceof Blob) b.arrayBuffer().then(function(ab){ sendReq('', _u8ToB64(new Uint8Array(ab))); });
+            else sendReq(String(b), '');
+          });
+        };
+        var _origFetch = self.fetch;
+        self.fetch = function(inp, ini) {
+          var ru = typeof inp === 'string' ? inp : ((inp && (inp.url || inp.href)) || String(inp || ''));
+          var nu = _norm(ru);
+          if (nu.indexOf('://') < 0 && nu.indexOf('data:') !== 0 && nu.indexOf('blob:') !== 0) {
+            try { nu = new URL(nu, self.location.href).href; } catch(_){}
+          }
+          if (nu.indexOf(self.__EXT_ORIGIN) === 0) {
+            var nextInp = (nu !== ru) ? ((typeof Request !== 'undefined' && inp instanceof Request) ? new Request(nu, inp) : nu) : inp;
+            return _origFetch(nextInp, ini);
+          }
+          if (nu.indexOf('http') === 0) {
+            return _bridgeFetch(nu, ini).catch(function(){ return _origFetch(inp, ini); });
+          }
+          return _origFetch(inp, ini);
+        };
+        if (typeof self.XMLHttpRequest === 'function') {
+          var _origOpen = self.XMLHttpRequest.prototype.open;
+          self.XMLHttpRequest.prototype.open = function(m, ru) {
+            var args = Array.prototype.slice.call(arguments);
+            args[1] = _norm(ru);
+            return _origOpen.apply(this, args);
+          };
+        }
+        if (typeof self.importScripts === 'function') {
+          var _origImp = self.importScripts.bind(self);
+          self.importScripts = function() {
+            var args = [];
+            for (var i = 0; i < arguments.length; i++) args.push(_norm(arguments[i]));
+            return _origImp.apply(self, args);
+          };
+        }
+      })();
+    """.trimIndent() + "\n"
+  }
+
   fun maybeInterceptExtensionResource(request: WebResourceRequest): WebResourceResponse? {
     val uri = request.url ?: return null
-    val host = uri.host?.lowercase(Locale.US) ?: return null
-    if (!host.startsWith("ext-") || !host.endsWith(".local")) return null
+    val target = extractExtUrlTarget(uri.toString()) ?: return null
+    val extId = target.first
+    val relPath = Uri.decode(target.second)
 
+    val reqOrigin = request.requestHeaders["Origin"] ?: request.requestHeaders["origin"]
     val corsHeaders =
-      mapOf(
-        "Access-Control-Allow-Origin" to "*",
-        "Access-Control-Allow-Methods" to "GET, POST, OPTIONS",
-        "Access-Control-Allow-Headers" to "*",
-        "Access-Control-Expose-Headers" to "*",
-        "Cross-Origin-Resource-Policy" to "cross-origin",
-      )
+      if (!reqOrigin.isNullOrBlank() && reqOrigin != "null") {
+        mapOf(
+          "Access-Control-Allow-Origin" to reqOrigin,
+          "Access-Control-Allow-Credentials" to "true",
+          "Access-Control-Allow-Methods" to "GET, POST, HEAD, OPTIONS",
+          "Access-Control-Allow-Headers" to "*",
+          "Access-Control-Expose-Headers" to "*",
+          "Cross-Origin-Resource-Policy" to "cross-origin",
+          "Vary" to "Origin",
+        )
+      } else {
+        mapOf(
+          "Access-Control-Allow-Origin" to "*",
+          "Access-Control-Allow-Methods" to "GET, POST, HEAD, OPTIONS",
+          "Access-Control-Allow-Headers" to "*",
+          "Access-Control-Expose-Headers" to "*",
+          "Cross-Origin-Resource-Policy" to "cross-origin",
+        )
+      }
     if (request.method.equals("OPTIONS", ignoreCase = true)) {
       return WebResourceResponse("text/plain", "utf-8", 204, "No Content", corsHeaders, ByteArrayInputStream(ByteArray(0)))
     }
 
-    val extId = host.removePrefix("ext-").removeSuffix(".local")
-    val ext = extensionRepo.extensions.value.firstOrNull { it.id.equals(extId, ignoreCase = true) } ?: return null
-    val relPath = uri.path?.trimStart('/').orEmpty()
-    if (relPath.isBlank()) return null
-
+    val ext = resolveInstalledExtension(extId, relPath) ?: return null
     val bytes = extensionRepo.readExtensionBytes(ext, relPath) ?: return null
     val mime = guessMimeType(relPath)
     val finalBytes =
-      if (mime == "text/html") {
-        val rawHtml =
-          bytes.toString(Charsets.UTF_8)
-            .replace(
-              Regex("<meta[^>]*http-equiv\\s*=\\s*[\"']?Content-Security-Policy[\"']?[^>]*>", RegexOption.IGNORE_CASE),
-              "",
-            )
-        val shimTag =
-          "<script>${safeInlineScript(buildExtensionShimJs(ext, isBackground = false, isExtContext = true, slotIndex = -1))}</script>"
-        val headRegex = Regex("<head(?:\\s[^>]*)?>", RegexOption.IGNORE_CASE)
-        val headMatch = headRegex.find(rawHtml)
-        val patched =
-          if (headMatch != null) {
-            rawHtml.replaceRange(headMatch.range, "${headMatch.value}$shimTag")
-          } else {
-            "$shimTag$rawHtml"
-          }
-        patched.toByteArray(Charsets.UTF_8)
-      } else {
-        bytes
+      when {
+        mime == "text/html" -> {
+          val rawHtml =
+            bytes.toString(Charsets.UTF_8)
+              .replace(
+                Regex("<meta[^>]*http-equiv\\s*=\\s*[\"']?Content-Security-Policy[\"']?[^>]*>", RegexOption.IGNORE_CASE),
+                "",
+              )
+          val shimTag =
+            "<script>${safeInlineScript(buildExtensionShimJs(ext, isBackground = false, isExtContext = true, slotIndex = -1))}</script>"
+          val headRegex = Regex("<head(?:\\s[^>]*)?>", RegexOption.IGNORE_CASE)
+          val headMatch = headRegex.find(rawHtml)
+          val patched =
+            if (headMatch != null) {
+              rawHtml.replaceRange(headMatch.range, "${headMatch.value}$shimTag")
+            } else {
+              "$shimTag$rawHtml"
+            }
+          patched.toByteArray(Charsets.UTF_8)
+        }
+        mime == "application/javascript" && uri.getQueryParameter("_extw") == "1" -> {
+          val preamble = buildSameOriginWorkerPreamble(ext.id).toByteArray(Charsets.UTF_8)
+          preamble + bytes
+        }
+        else -> bytes
       }
     val encoding = if (mime.startsWith("text/") || mime == "application/javascript" || mime == "application/json") "UTF-8" else null
     val fullHeaders = corsHeaders + ("Content-Length" to finalBytes.size.toString())
-    return WebResourceResponse(mime, encoding, 200, "OK", fullHeaders, ByteArrayInputStream(finalBytes))
+    val streamBytes = if (request.method.equals("HEAD", ignoreCase = true)) ByteArray(0) else finalBytes
+    return WebResourceResponse(mime, encoding, 200, "OK", fullHeaders, ByteArrayInputStream(streamBytes))
   }
 
   fun injectMatchingScripts(webView: WebView, url: String, runAt: String, slotIndex: Int) {
@@ -637,6 +897,13 @@ class ExtensionInjectionHelper(
                 var sc = document.createElement('script');
                 sc.type = 'module';
                 sc.src = 'https://ext-${ext.id}.local/$cleanRel';
+                sc.onerror = function() {
+                  try {
+                    if (window.__UserExtGlobalBridge && window.__UserExtGlobalBridge.logMsg) {
+                      window.__UserExtGlobalBridge.logMsg($slotIndex, ${JSONObject.quote(ext.name)}, 'Module load failed ($jsRel)');
+                    }
+                  } catch(_){}
+                };
                 (document.head || document.documentElement).appendChild(sc);
               } catch(e){}
             })();
@@ -719,6 +986,19 @@ class ExtensionInjectionHelper(
         lower.contains("meta.com/captcha") ||
         lower.contains("hcaptcha.com") ||
         lower.contains("challenges.cloudflare.com")
+    val isNoiseAdFrame =
+      !isDocPath && (
+        lower.contains("doubleclick.net") ||
+          lower.contains("/activityi;") ||
+          lower.contains("googletagmanager.com") ||
+          lower.contains("googlesyndication.com") ||
+          lower.contains("googleadservices.com") ||
+          lower.contains("fbthirdpartypixel.com") ||
+          lower.contains("/pagead/") ||
+          lower.contains("/tr/?")
+      )
+    if (isNoiseAdFrame) return null
+
     val looksHtml =
       accept.contains("text/html", ignoreCase = true) ||
         isDocPath
@@ -1064,7 +1344,7 @@ class ExtensionInjectionHelper(
         object : WebChromeClient() {
           override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
             if (consoleMessage.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
-              onExtensionLog?.invoke(0, "[Popup:${ext.name}] ${consoleMessage.message()}")
+              onExtensionLog?.invoke(resolveActiveSlot(), "[Popup:${ext.name}] ${consoleMessage.message()}")
             }
             return super.onConsoleMessage(consoleMessage)
           }
@@ -1412,6 +1692,9 @@ class ExtensionInjectionHelper(
     senderUrl: String,
     frameId: Int = -1,
   ) {
+    if (slotIndex in pageWebViewRefs.indices) {
+      activeTabPortIds[portId] = slotIndex
+    }
     val bgWv = bgWebViews[extId]
     val offWv = offscreenWebViews[extId]
     val isBgReady = bgWv != null && bgReadyFlags[extId] == true
@@ -1533,12 +1816,14 @@ class ExtensionInjectionHelper(
   }
 
   private fun performNativeFetchToResultJson(
+    slotIndex: Int,
     url: String,
     method: String,
     headersJson: String,
     bodyText: String,
     bodyBase64: String,
   ): String {
+    val resolvedSlot = if (slotIndex in pageWebViewRefs.indices) slotIndex else resolveActiveSlot()
     return try {
       val hMap = mutableMapOf<String, String>()
       val obj = runCatching { JSONObject(headersJson) }.getOrNull()
@@ -1548,6 +1833,13 @@ class ExtensionInjectionHelper(
           val k = it.next()
           hMap[k] = obj.optString(k)
         }
+      }
+      if (hMap.keys.none { it.equals("Cookie", ignoreCase = true) }) {
+        val cookies = runCatching { cookieProvider?.invoke(resolvedSlot, url).orEmpty() }.getOrDefault("")
+        if (cookies.isNotBlank()) hMap["Cookie"] = cookies
+      }
+      if (hMap.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+        slotUserAgents.getOrNull(resolvedSlot)?.takeIf { it.isNotBlank() }?.let { hMap["User-Agent"] = it }
       }
       val decodedBytes =
         if (bodyBase64.isNotBlank()) {
@@ -1568,12 +1860,31 @@ class ExtensionInjectionHelper(
         }
         .toString()
     } catch (t: Throwable) {
-      onExtensionLog?.invoke(0, "[ExtNet] ${url.take(90)} failed: ${t.message}")
+      onExtensionLog?.invoke(resolvedSlot, "[ExtNet] ${url.take(90)} failed: ${t.message}")
       JSONObject().apply { put("error", t.message ?: "Fetch failed") }.toString()
     }
   }
 
   inner class UserExtGlobalPageBridge {
+    @JavascriptInterface
+    fun readExtResourceBase64(extId: String, relPath: String): String {
+      val cleanRel = Uri.decode(relPath.substringBefore('?').substringBefore('#')).trimStart('/').removePrefix("./")
+      if (cleanRel.isBlank()) return ""
+      val ext = resolveInstalledExtension(extId, cleanRel) ?: return ""
+      val bytes = extensionRepo.readExtensionBytes(ext, cleanRel) ?: return ""
+      val mime = guessMimeType(cleanRel)
+      val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+      return JSONObject()
+        .apply {
+          put("ok", true)
+          put("status", 200)
+          put("statusText", "OK")
+          put("contentType", mime)
+          put("bodyBase64", b64)
+        }
+        .toString()
+    }
+
     @JavascriptInterface
     fun storageGet(extId: String, keysJson: String): String = performStorageGet(extId, keysJson)
 
@@ -1601,8 +1912,11 @@ class ExtensionInjectionHelper(
     @JavascriptInterface
     fun getLatestEventSeq(slotIndex: Int): Long {
       if (slotIndex in slotFrameEvents.indices) {
-        val lastSeq = slotFrameEvents[slotIndex].lastOrNull()?.seq
-        if (lastSeq != null) return lastSeq
+        val cutoff = System.currentTimeMillis() - 1500L
+        val lastOldSeq = slotFrameEvents[slotIndex].lastOrNull { it.createdAt <= cutoff }?.seq
+        if (lastOldSeq != null) return lastOldSeq
+        val firstSeq = slotFrameEvents[slotIndex].firstOrNull()?.seq
+        if (firstSeq != null) return (firstSeq - 1L).coerceAtLeast(0L)
       }
       return frameEventSeq.get()
     }
@@ -1713,10 +2027,10 @@ class ExtensionInjectionHelper(
       bodyBase64: String,
     ) {
       scope.launch {
-        val resultJson = performNativeFetchToResultJson(url, method, headersJson, bodyText, bodyBase64)
+        val idx = if (slotIndex in pageWebViewRefs.indices) slotIndex else resolveActiveSlot()
+        val resultJson = performNativeFetchToResultJson(idx, url, method, headersJson, bodyText, bodyBase64)
         evictOldEntries(resolvedFetchReplies)
         resolvedFetchReplies[reqId] = resultJson
-        val idx = if (slotIndex in pageWebViewRefs.indices) slotIndex else resolveActiveSlot()
         val evSeq = enqueueFrameEvent(idx, "fetchResolve", extId, reqId, resultJson)
         val pageJs = broadcastToFramesJs("fetchResolve", extId, reqId, resultJson, "", evSeq)
         pageWebViewRefs.getOrNull(idx)?.get()?.let { wv ->
@@ -1728,7 +2042,7 @@ class ExtensionInjectionHelper(
     @JavascriptInterface
     fun logMsg(slotIndex: Int, extName: String, msg: String) {
       if (msg.isNotBlank()) {
-        onExtensionLog?.invoke(if (slotIndex in 0..3) slotIndex else 0, "[Ext:$extName] $msg")
+        onExtensionLog?.invoke(if (slotIndex in 0..3) slotIndex else resolveActiveSlot(), "[Ext:$extName] $msg")
       }
     }
   }
@@ -1771,7 +2085,7 @@ class ExtensionInjectionHelper(
 
     @JavascriptInterface
     fun getAllFrames(tabId: Int): String {
-      val slot = if (tabId >= 1000) (tabId - 1000) % 4 else resolveActiveSlot()
+      val slot = resolveSlotFromTabId(tabId) ?: resolveActiveSlot()
       val arr = JSONArray()
       val mainUrl = if (slot in pageUrlRefs.indices) pageUrlRefs[slot] else "about:blank"
       arr.put(
@@ -1961,7 +2275,8 @@ class ExtensionInjectionHelper(
           buildString {
             if (arr != null) {
               for (i in 0 until arr.length()) {
-                val rel = arr.optString(i).trimStart('/').removePrefix("./")
+                val raw = arr.optString(i)
+                val rel = extractExtUrlTarget(raw)?.second ?: raw.trimStart('/').removePrefix("./")
                 val fileJs = extensionRepo.readExtensionFile(ext, rel).orEmpty()
                 if (fileJs.isNotBlank()) {
                   if (looksLikeEsModule(fileJs)) hasModuleFiles = true
@@ -2068,7 +2383,7 @@ class ExtensionInjectionHelper(
     @JavascriptInterface
     fun logMsg(msg: String) {
       val name = extensionRepo.extensions.value.firstOrNull { it.id == extId }?.name ?: extId
-      if (msg.isNotBlank()) onExtensionLog?.invoke(0, "[Ext:$name] $msg")
+      if (msg.isNotBlank()) onExtensionLog?.invoke(resolveActiveSlot(), "[Ext:$name] $msg")
     }
 
     @JavascriptInterface
@@ -2086,7 +2401,7 @@ class ExtensionInjectionHelper(
       bodyBase64: String,
     ) {
       scope.launch {
-        val resultJson = performNativeFetchToResultJson(url, method, headersJson, bodyText, bodyBase64)
+        val resultJson = performNativeFetchToResultJson(resolveActiveSlot(), url, method, headersJson, bodyText, bodyBase64)
         val evalJs =
           "window.__userExtResolve && window.__userExtResolve(${JSONObject.quote(reqId)}, ${JSONObject.quote(resultJson)});"
         bgWebViews[extId]?.let { it.post { it.evaluateJavascript(evalJs, null) } }
@@ -2233,6 +2548,19 @@ class ExtensionInjectionHelper(
         var pendingTabOrScriptReplies = {};
         var activePorts = {};
         var seq = 1;
+        var INSTANCE_TAG = (SLOT_IDX >= 0 ? String(SLOT_IDX) : (IS_BG ? 'bg' : 'x')) + '_' + MY_FRAME_ID + '_' + Math.random().toString(36).slice(2, 7);
+        function nextUid(prefix) {
+          return prefix + '_${safeSuffix}_' + INSTANCE_TAG + '_' + (seq++);
+        }
+        function resolveSlotFromTabId(tabId) {
+          var n = Number(tabId);
+          if (!isFinite(n)) return 0;
+          if (n >= 1000 && n <= 1003) return n - 1000;
+          if (n >= 1000 && (n - 1000) % 100 === 0 && ((n - 1000) / 100) < 4) return Math.floor((n - 1000) / 100);
+          if (n >= 1000) return (n - 1000) % 4;
+          if (n >= 0 && n <= 3) return Math.floor(n);
+          return 0;
+        }
 
         function makeEvent(list) {
           return {
@@ -2441,7 +2769,7 @@ class ExtensionInjectionHelper(
 
         function performNativeFetch(url, method, headersObj, bodyText, bodyBase64) {
           return new Promise(function(res, rej) {
-            var id = 'uf_${safeSuffix}_' + (seq++);
+            var id = nextUid('uf');
             pendingFetch[id] = {
               resolve: function(r){ res(buildFetchResponse(r, url)); },
               reject: rej
@@ -2936,15 +3264,125 @@ class ExtensionInjectionHelper(
           };
         }
 
+        (function() {
+          var memCaches = {};
+          var makeMemCache = function(name) {
+            var store = memCaches[name] = memCaches[name] || {};
+            var c = {
+              match: function(req) {
+                var k = typeof req === 'string' ? req : ((req && req.url) || String(req));
+                var hit = store[k];
+                return Promise.resolve(hit ? (hit.clone ? hit.clone() : hit) : undefined);
+              },
+              matchAll: function(req) {
+                return c.match(req).then(function(r){ return r ? [r] : []; });
+              },
+              put: function(req, res) {
+                var k = typeof req === 'string' ? req : ((req && req.url) || String(req));
+                try { store[k] = res && res.clone ? res.clone() : res; } catch(_){ store[k] = res; }
+                return Promise.resolve();
+              },
+              add: function(req) {
+                var k = typeof req === 'string' ? req : ((req && req.url) || String(req));
+                return fetch(req).then(function(r) {
+                  if (r && r.ok) { try { store[k] = r.clone ? r.clone() : r; } catch(_){} }
+                });
+              },
+              addAll: function(reqs) { return Promise.all((reqs || []).map(function(r){ return c.add(r); })); },
+              delete: function(req) {
+                var k = typeof req === 'string' ? req : ((req && req.url) || String(req));
+                var had = k in store; delete store[k]; return Promise.resolve(had);
+              },
+              keys: function() {
+                return Promise.resolve(Object.keys(store).map(function(u){ return typeof Request === 'function' ? new Request(u) : { url: u }; }));
+              }
+            };
+            return c;
+          };
+          try {
+            if (!window.caches || typeof window.caches.open !== 'function') {
+              window.caches = {
+                open: function(n) { return Promise.resolve(makeMemCache(String(n || 'default'))); },
+                has: function(n) { return Promise.resolve(String(n || 'default') in memCaches); },
+                delete: function(n) { var k = String(n || 'default'); var had = k in memCaches; delete memCaches[k]; return Promise.resolve(had); },
+                keys: function() { return Promise.resolve(Object.keys(memCaches)); },
+                match: function() { return Promise.resolve(undefined); }
+              };
+            } else if (!window.caches.__metaWrapped) {
+              var origOpen = window.caches.open.bind(window.caches);
+              window.caches.open = function(n) {
+                try {
+                  return Promise.resolve(origOpen(n)).catch(function(){ return makeMemCache(String(n || 'default')); });
+                } catch(_) {
+                  return Promise.resolve(makeMemCache(String(n || 'default')));
+                }
+              };
+              window.caches.__metaWrapped = true;
+            }
+          } catch(_){}
+        })();
+
         if (typeof window.Worker === 'function' && !window['__userExtWorkerPatched']) {
           window['__userExtWorkerPatched'] = true;
           var OrigWorker = window.Worker;
+          var attachWorkerBridge = function(wk) {
+            try {
+              if (typeof MessageChannel !== 'function' || !wk || typeof wk.postMessage !== 'function') return wk;
+              var ch = new MessageChannel();
+              ch.port1.onmessage = function(ev) {
+                var d = ev && ev.data;
+                if (!d || !d.__metaExtWorkerFetchReq) return;
+                var sendReply = function(ok, payload, errMsg) {
+                  try { ch.port1.postMessage({ __metaExtWorkerFetchRes: true, reqId: d.reqId, ok: ok, data: payload, error: errMsg || '' }); } catch(_){}
+                };
+                if (d.extId && d.extRel && G && typeof G.readExtResourceBase64 === 'function') {
+                  try {
+                    var rawRes = G.readExtResourceBase64(d.extId, d.extRel);
+                    if (rawRes) {
+                      var parsedRes = JSON.parse(rawRes);
+                      if (parsedRes && parsedRes.ok) {
+                        sendReply(true, {
+                          status: parsedRes.status || 200,
+                          statusText: parsedRes.statusText || 'OK',
+                          contentType: parsedRes.contentType || 'application/octet-stream',
+                          headers: { 'content-type': parsedRes.contentType || 'application/octet-stream' },
+                          bodyBase64: parsedRes.bodyBase64 || ''
+                        });
+                        return;
+                      }
+                    }
+                  } catch(_){}
+                }
+                performNativeFetch(d.url, d.method || 'GET', d.headersObj || {}, d.bodyText || '', d.bodyBase64 || '').then(function(resp) {
+                  return resp.arrayBuffer().then(function(ab) {
+                    var hdrs = {};
+                    if (resp.headers && resp.headers.forEach) resp.headers.forEach(function(v, k){ hdrs[k] = v; });
+                    sendReply(true, {
+                      status: resp.status,
+                      statusText: resp.statusText,
+                      contentType: hdrs['content-type'] || 'application/octet-stream',
+                      headers: hdrs,
+                      bodyBase64: uint8ToBase64(new Uint8Array(ab))
+                    });
+                  });
+                }).catch(function(err) {
+                  sendReply(false, null, (err && err.message) || 'Worker fetch failed');
+                });
+              };
+              wk.postMessage({ __metaExtInitPort: true }, [ch.port2]);
+            } catch(_){}
+            return wk;
+          };
           window.Worker = function(scriptURL, options) {
             var rawUrl = (scriptURL && typeof scriptURL === 'object' && scriptURL.href) ? scriptURL.href : String(scriptURL || '');
             var u = normalizeExtUrl(rawUrl);
             var m = u.match(/^https:\/\/ext-([^.]+)\.local\/(.*)$/i);
             if (m && location.origin === ('https://ext-' + m[1] + '.local')) {
-              return new OrigWorker(u, options);
+              var hashIdx = u.indexOf('#');
+              var basePart = hashIdx >= 0 ? u.slice(0, hashIdx) : u;
+              var hashPart = hashIdx >= 0 ? u.slice(hashIdx) : '';
+              var sep = basePart.indexOf('?') >= 0 ? '&' : '?';
+              return attachWorkerBridge(new OrigWorker(basePart + sep + '_extw=1' + hashPart, options));
             }
             if (m && location.origin !== ('https://ext-' + m[1] + '.local')) {
               try {
@@ -2958,9 +3396,14 @@ class ExtensionInjectionHelper(
                     'self.__EXT_ID=' + JSON.stringify(wExtId) + ';' +
                     'self.__EXT_BASE_URL=' + JSON.stringify(baseDir) + ';' +
                     'self.__EXT_ORIGIN=' + JSON.stringify('https://ext-' + wExtId + '.local') + ';' +
-                    'self.chrome=self.chrome||{runtime:{id:self.__EXT_ID,getURL:function(p){return self.__EXT_ORIGIN+"/"+String(p||"").replace(/^\\/+/,"");}}};' +
+                    'self.chrome=self.chrome||{runtime:{id:self.__EXT_ID,getURL:function(p){return self.__EXT_ORIGIN+"/"+String(p||"").replace(/^(?:\\.?\\/)+/,"");}}};' +
                     'self.browser=self.browser||self.chrome;' +
-                    'var _origFetch=self.fetch;self.fetch=function(inp,ini){var ru=typeof inp==="string"?inp:((inp&&inp.url)||(inp&&inp.href)||"");var nu=String(ru).replace(/^(?:chrome|moz)-extension:\\/\\/[^\\/]+\\//i,self.__EXT_ORIGIN+"/");if(nu&&nu.indexOf("://")<0&&nu.indexOf("data:")!==0&&nu.indexOf("blob:")!==0){try{nu=new URL(nu,self.__EXT_BASE_URL).href;}catch(_){}}if(nu!==ru){if(typeof Request!=="undefined"&&inp instanceof Request)return _origFetch(new Request(nu,inp),ini);return _origFetch(nu,ini);}return _origFetch(inp,ini);};' +
+                    'var _bp=null,_bq=[],_pb={},_bs=1;' +
+                    'self.addEventListener("message",function(ev){if(ev&&ev.data&&ev.data.__metaExtInitPort&&ev.ports&&ev.ports[0]){_bp=ev.ports[0];_bp.onmessage=function(m){var md=m&&m.data;if(!md||!md.__metaExtWorkerFetchRes)return;var c=_pb[md.reqId];if(!c)return;delete _pb[md.reqId];if(md.ok)c.resolve(md.data);else c.reject(new Error(md.error||"Worker fetch failed"));};while(_bq.length){try{_bp.postMessage(_bq.shift());}catch(_){break;}}if(typeof ev.stopImmediatePropagation==="function")ev.stopImmediatePropagation();}});' +
+                    'var _u8f=function(b){if(!b)return new Uint8Array(0);var s=atob(b),a=new Uint8Array(s.length);for(var i=0;i<s.length;i++)a[i]=s.charCodeAt(i);return a;};' +
+                    'var _u8t=function(u){var p=[];for(var i=0;i<u.length;i+=0x8000)p.push(String.fromCharCode.apply(null,u.subarray(i,i+0x8000)));return btoa(p.join(""));};' +
+                    'var _bf=function(url,ini,eid,erel){return new Promise(function(res,rej){var id="wb_"+(_bs++);_pb[id]={resolve:function(d){try{var bytes=_u8f(d.bodyBase64||"");var h=new Headers();if(d.headers)Object.keys(d.headers).forEach(function(k){try{h.append(k,String(d.headers[k]));}catch(_){}});if(!h.has("content-type")&&d.contentType)h.set("content-type",d.contentType);var ns=(d.status===204||d.status===205||d.status===304);res(new Response(ns?null:bytes,{status:d.status||200,statusText:d.statusText||"OK",headers:h}));}catch(e){rej(e);}},reject:rej};var ho={};if(ini&&ini.headers){if(typeof Headers!=="undefined"&&ini.headers instanceof Headers)ini.headers.forEach(function(v,k){ho[k]=v;});else if(typeof ini.headers==="object")Object.assign(ho,ini.headers);}var snd=function(bt,bb){var msg={__metaExtWorkerFetchReq:true,reqId:id,url:url,method:(ini&&ini.method)||"GET",headersObj:ho,bodyText:bt,bodyBase64:bb,extId:eid||"",extRel:erel||""};if(_bp)_bp.postMessage(msg);else _bq.push(msg);};var b=ini&&ini.body;if(b===undefined||b===null)snd("","");else if(typeof b==="string")snd(b,"");else if(b instanceof ArrayBuffer)snd("",_u8t(new Uint8Array(b)));else if(ArrayBuffer.isView(b))snd("",_u8t(new Uint8Array(b.buffer,b.byteOffset,b.byteLength)));else if(typeof Blob!=="undefined"&&b instanceof Blob)b.arrayBuffer().then(function(ab){snd("",_u8t(new Uint8Array(ab)));});else snd(String(b),"");});};' +
+                    'var _origFetch=self.fetch;self.fetch=function(inp,ini){var ru=typeof inp==="string"?inp:((inp&&(inp.url||inp.href))||"");var nu=String(ru).replace(/^(?:chrome|moz)-extension:\\/\\/[^\\/]+\\//i,self.__EXT_ORIGIN+"/");if(nu&&nu.indexOf("://")<0&&nu.indexOf("data:")!==0&&nu.indexOf("blob:")!==0){try{nu=new URL(nu,self.__EXT_BASE_URL).href;}catch(_){}}var nextInp=(nu!==ru)?((typeof Request!=="undefined"&&inp instanceof Request)?new Request(nu,inp):nu):inp;var em=nu.match(/^https:\\/\\/ext-([^.]+)\\.local\\/([^?#]*)/i);if(em)return _origFetch(nextInp,ini).catch(function(){return _bf(nu,ini,em[1],decodeURIComponent(em[2]||""));});if(nu.indexOf("http")===0)return _origFetch(nextInp,ini).catch(function(){return _bf(nu,ini);});return _origFetch(nextInp,ini);};' +
                     'if(typeof self.XMLHttpRequest==="function"){var _origXhrOpen=self.XMLHttpRequest.prototype.open;self.XMLHttpRequest.prototype.open=function(mth,ru){var s=String(ru||"").replace(/^(?:chrome|moz)-extension:\\/\\/[^\\/]+\\//i,self.__EXT_ORIGIN+"/");if(s&&s.indexOf("://")<0&&s.indexOf("data:")!==0&&s.indexOf("blob:")!==0){try{s=new URL(s,self.__EXT_BASE_URL).href;}catch(_){}}var a=Array.prototype.slice.call(arguments);a[1]=s;return _origXhrOpen.apply(this,a);};}';
                   var classicImportShim =
                     'var _origImport=typeof self.importScripts==="function"?self.importScripts.bind(self):null;' +
@@ -2985,11 +3428,11 @@ class ExtensionInjectionHelper(
                     workerSrc = sharedPreamble + classicImportShim + '\n' + xhr.responseText;
                   }
                   var blobUrl = URL.createObjectURL(new Blob([workerSrc], { type: 'application/javascript' }));
-                  return new OrigWorker(blobUrl, options);
+                  return attachWorkerBridge(new OrigWorker(blobUrl, options));
                 }
               } catch(e){}
             }
-            return new OrigWorker(u !== rawUrl ? u : scriptURL, options);
+            return attachWorkerBridge(new OrigWorker(u !== rawUrl ? u : scriptURL, options));
           };
           window.Worker.prototype = OrigWorker.prototype;
         }
@@ -3005,6 +3448,24 @@ class ExtensionInjectionHelper(
             active: { state: 'activated' },
             update: function(){ return Promise.resolve(); }
           };
+          if (!window['__metaExtSwEventsFired_' + EXT_ID]) {
+            window['__metaExtSwEventsFired_' + EXT_ID] = true;
+            var fireSwLifecycle = function() {
+              try {
+                var mkEvt = function(name) {
+                  var ev = new Event(name);
+                  ev.waitUntil = function(p) { return Promise.resolve(p); };
+                  return ev;
+                };
+                self.dispatchEvent(mkEvt('install'));
+                setTimeout(function() {
+                  try { self.dispatchEvent(mkEvt('activate')); } catch(_){}
+                }, 15);
+              } catch(_){}
+            };
+            if (document.readyState === 'complete') setTimeout(fireSwLifecycle, 25);
+            else window.addEventListener('load', function(){ setTimeout(fireSwLifecycle, 25); }, { once: true });
+          }
         }
 
         function rewriteFetchInput(input, normUrl, rawUrl) {
@@ -3133,7 +3594,27 @@ class ExtensionInjectionHelper(
               var rawUrl = typeof input === 'string' ? input : ((input && input.url) || (input && input.href) || '');
               var normUrl = normalizeExtUrl(rawUrl);
               if (normUrl.indexOf('https://ext-') === 0) {
-                return origFetch(rewriteFetchInput(input, normUrl, rawUrl), init);
+                var extMatch = normUrl.match(/^https:\/\/ext-([^.]+)\.local\/([^?#]*)/i);
+                return origFetch(rewriteFetchInput(input, normUrl, rawUrl), init).catch(function(err) {
+                  if (extMatch && G && typeof G.readExtResourceBase64 === 'function') {
+                    try {
+                      var rawRes = G.readExtResourceBase64(extMatch[1], decodeURIComponent(extMatch[2] || ''));
+                      if (rawRes) {
+                        var parsed = JSON.parse(rawRes);
+                        if (parsed && parsed.ok) {
+                          return buildFetchResponse({
+                            status: parsed.status || 200,
+                            statusText: parsed.statusText || 'OK',
+                            bodyBase64: parsed.bodyBase64 || '',
+                            contentType: parsed.contentType || 'application/octet-stream',
+                            headers: { 'content-type': parsed.contentType || 'application/octet-stream' }
+                          }, normUrl);
+                        }
+                      }
+                    } catch(_){}
+                  }
+                  throw err;
+                });
               }
               if (normUrl.indexOf('http') !== 0) {
                 return origFetch(input, init);
@@ -3172,6 +3653,75 @@ class ExtensionInjectionHelper(
                     return true;
                   } catch(_) { return false; }
                 };
+                var isExtOrThirdParty = function(u) {
+                  if (!u || u.indexOf('http') !== 0) return false;
+                  if (u.indexOf('https://ext-') === 0) return true;
+                  return isExternalThirdParty(u);
+                };
+                var tryXhrFallback = function(errEvent, body) {
+                  _fallbackUsed = true;
+                  var rt = proxy.responseType || '';
+                  var em = _url.match(/^https:\/\/ext-([^.]+)\.local\/([^?#]*)/i);
+                  if (em && G && typeof G.readExtResourceBase64 === 'function') {
+                    try {
+                      var rawRes = G.readExtResourceBase64(em[1], decodeURIComponent(em[2] || ''));
+                      if (rawRes) {
+                        var parsedRes = JSON.parse(rawRes);
+                        if (parsedRes && parsedRes.ok) {
+                          var extResp = buildFetchResponse({
+                            status: parsedRes.status || 200,
+                            statusText: parsedRes.statusText || 'OK',
+                            bodyBase64: parsedRes.bodyBase64 || '',
+                            contentType: parsedRes.contentType || 'application/octet-stream',
+                            headers: { 'content-type': parsedRes.contentType || 'application/octet-stream' }
+                          }, _url);
+                          proxy.status = extResp.status;
+                          proxy.statusText = extResp.statusText;
+                          proxy.responseURL = _url;
+                          proxy.__resHeaders = { 'content-type': parsedRes.contentType || 'application/octet-stream' };
+                          var finishExt = function(val, txt) {
+                            proxy.response = val; proxy.responseText = txt; proxy.readyState = 4;
+                            emitLocal('readystatechange', { type: 'readystatechange', target: proxy });
+                            var ev = { type: 'load', target: proxy };
+                            emitLocal('load', ev);
+                            emitLocal('loadend', ev);
+                          };
+                          if (rt === 'arraybuffer') extResp.arrayBuffer().then(function(ab){ finishExt(ab, ''); });
+                          else if (rt === 'blob') extResp.blob().then(function(bl){ finishExt(bl, ''); });
+                          else if (rt === 'json') extResp.text().then(function(t){ try { finishExt(JSON.parse(t), t); } catch(_){ finishExt(null, t); } });
+                          else extResp.text().then(function(t){ finishExt(t, t); });
+                          return;
+                        }
+                      }
+                    } catch(_){}
+                  }
+                  serializeRequestForNative(_url, { method: _method, headers: _headers, body: body }).then(function(reqData){
+                    return performNativeFetch(reqData.url, reqData.method, reqData.headersObj, reqData.bodyText, reqData.bodyBase64);
+                  }).then(function(resp){
+                    proxy.status = resp.status;
+                    proxy.statusText = resp.statusText;
+                    proxy.responseURL = resp.url;
+                    var hdrMap = {};
+                    if (resp.headers && resp.headers.forEach) resp.headers.forEach(function(v, k){ hdrMap[String(k).toLowerCase()] = v; });
+                    proxy.__resHeaders = hdrMap;
+                    var finish = function(val, txt) {
+                      proxy.response = val; proxy.responseText = txt; proxy.readyState = 4;
+                      emitLocal('readystatechange', { type: 'readystatechange', target: proxy });
+                      var ev = { type: 'load', target: proxy };
+                      emitLocal('load', ev);
+                      emitLocal('loadend', ev);
+                    };
+                    if (rt === 'arraybuffer') resp.arrayBuffer().then(function(ab){ finish(ab, ''); });
+                    else if (rt === 'blob') resp.blob().then(function(bl){ finish(bl, ''); });
+                    else if (rt === 'json') resp.text().then(function(t){ try { finish(JSON.parse(t), t); } catch(_){ finish(null, t); } });
+                    else resp.text().then(function(t){ finish(t, t); });
+                  }).catch(function(err){
+                    proxy.readyState = 4;
+                    emitLocal('readystatechange', { type: 'readystatechange', target: proxy });
+                    emitLocal('error', err || errEvent);
+                    emitLocal('loadend', err || errEvent);
+                  });
+                };
                 var emitLocal = function(t, ev) {
                   var prop = proxy['on' + t];
                   if (typeof prop === 'function') try { prop.call(proxy, ev); } catch(_){}
@@ -3206,7 +3756,7 @@ class ExtensionInjectionHelper(
                     inner.withCredentials = Boolean(proxy.withCredentials);
                     inner.onreadystatechange = function() {
                       if (_fallbackUsed) return;
-                      if (inner.readyState === 4 && inner.status === 0 && _async && isExternalThirdParty(_url)) return;
+                      if (inner.readyState === 4 && inner.status === 0 && _async && isExtOrThirdParty(_url)) return;
                       proxy.readyState = inner.readyState; proxy.status = inner.status; proxy.statusText = inner.statusText;
                       try { proxy.responseText = (inner.responseType === '' || inner.responseType === 'text') ? inner.responseText : ''; } catch(_){}
                       try { proxy.response = inner.response; } catch(_){}
@@ -3215,47 +3765,20 @@ class ExtensionInjectionHelper(
                     };
                     inner.onload = function(e){
                       if (_fallbackUsed) return;
-                      if (inner.status === 0 && _async && isExternalThirdParty(_url)) return;
+                      if (inner.status === 0 && _async && isExtOrThirdParty(_url)) return;
                       emitLocal('load', e);
                     };
                     inner.onloadend = function(e){
                       if (_fallbackUsed) return;
-                      if (inner.status === 0 && _async && isExternalThirdParty(_url)) return;
+                      if (inner.status === 0 && _async && isExtOrThirdParty(_url)) return;
                       emitLocal('loadend', e);
                     };
                     inner.onprogress = function(e){ if (!_fallbackUsed) emitLocal('progress', e); };
                     inner.onabort = function(e){ if (!_fallbackUsed) emitLocal('abort', e); };
                     inner.ontimeout = function(e){ if (!_fallbackUsed) emitLocal('timeout', e); };
                     inner.onerror = function(e) {
-                      if (_async && isExternalThirdParty(_url) && !_fallbackUsed) {
-                        _fallbackUsed = true;
-                        var rt = proxy.responseType || '';
-                        serializeRequestForNative(_url, { method: _method, headers: _headers, body: body }).then(function(reqData){
-                          return performNativeFetch(reqData.url, reqData.method, reqData.headersObj, reqData.bodyText, reqData.bodyBase64);
-                        }).then(function(resp){
-                          proxy.status = resp.status;
-                          proxy.statusText = resp.statusText;
-                          proxy.responseURL = resp.url;
-                          var hdrMap = {};
-                          if (resp.headers && resp.headers.forEach) resp.headers.forEach(function(v, k){ hdrMap[String(k).toLowerCase()] = v; });
-                          proxy.__resHeaders = hdrMap;
-                          var finish = function(val, txt) {
-                            proxy.response = val; proxy.responseText = txt; proxy.readyState = 4;
-                            emitLocal('readystatechange', { type: 'readystatechange', target: proxy });
-                            var ev = { type: 'load', target: proxy };
-                            emitLocal('load', ev);
-                            emitLocal('loadend', ev);
-                          };
-                          if (rt === 'arraybuffer') resp.arrayBuffer().then(function(ab){ finish(ab, ''); });
-                          else if (rt === 'blob') resp.blob().then(function(bl){ finish(bl, ''); });
-                          else if (rt === 'json') resp.text().then(function(t){ try { finish(JSON.parse(t), t); } catch(_){ finish(null, t); } });
-                          else resp.text().then(function(t){ finish(t, t); });
-                        }).catch(function(err){
-                          proxy.readyState = 4;
-                          emitLocal('readystatechange', { type: 'readystatechange', target: proxy });
-                          emitLocal('error', err);
-                          emitLocal('loadend', err);
-                        });
+                      if (_async && isExtOrThirdParty(_url) && !_fallbackUsed) {
+                        tryXhrFallback(e, body);
                         return;
                       }
                       emitLocal('error', e);
@@ -3401,7 +3924,7 @@ class ExtensionInjectionHelper(
             msg = b;
             cb = typeof c === 'function' ? c : undefined;
           }
-          var reqId = 'm_${safeSuffix}_' + (seq++);
+          var reqId = nextUid('m');
           return new Promise(function(resolve) {
             var done = false;
             var pollTimer = null;
@@ -3497,7 +4020,7 @@ class ExtensionInjectionHelper(
             __isMetaExtShim: true,
             id: EXT_ID,
             lastError: null,
-            getURL: function(p) { return 'https://ext-' + EXT_ID + '.local/' + String(p || '').replace(/^\/+/, ''); },
+            getURL: function(p) { return 'https://ext-' + EXT_ID + '.local/' + String(p || '').replace(/^(?:\.?\/)+/, ''); },
             getManifest: function() { return manifestData; },
             onMessage: makeEvent(listeners),
             onConnect: makeEvent(portListeners),
@@ -3541,7 +4064,7 @@ class ExtensionInjectionHelper(
               hasListener: function(fn) { return startupListeners.indexOf(fn) >= 0; }
             },
             connect: function(opts) {
-              var portId = 'p_${safeSuffix}_' + (seq++);
+              var portId = nextUid('p');
               var portName = (opts && opts.name) || 'port';
               var port = createLocalPortObj(portId, portName, { id: EXT_ID, url: String(location.href || '') }, false);
               var sUrl = String(location.href || '');
@@ -3615,9 +4138,9 @@ class ExtensionInjectionHelper(
             sendMessage: function(tabId, msg, optsOrCb, maybeCb){
               var opts = (optsOrCb && typeof optsOrCb === 'object') ? optsOrCb : {};
               var cb = typeof optsOrCb === 'function' ? optsOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
-              var sIdx = Number(tabId) >= 1000 ? (Number(tabId) - 1000) % 4 : 0;
+              var sIdx = resolveSlotFromTabId(tabId);
               var frameId = (opts.frameId !== undefined && opts.frameId !== null) ? Number(opts.frameId) : -1;
-              var reqId = 'tm_${safeSuffix}_' + (seq++);
+              var reqId = nextUid('tm');
               return new Promise(function(resolve){
                 var done = false;
                 var finish = function(val) {
@@ -3641,8 +4164,8 @@ class ExtensionInjectionHelper(
             },
             connect: function(tabId, opts){
               var tId = Number(tabId) || 1000;
-              var sIdx = tId >= 1000 ? (tId - 1000) % 4 : 0;
-              var portId = 'pt_${safeSuffix}_' + (seq++);
+              var sIdx = resolveSlotFromTabId(tId);
+              var portId = nextUid('pt');
               var portName = (opts && opts.name) || 'tabPort';
               var frameId = (opts && opts.frameId !== undefined && opts.frameId !== null) ? Number(opts.frameId) : -1;
               var tabUrl = (B && B.getTabUrl) ? B.getTabUrl(sIdx) : String(location.href || '');
@@ -3652,10 +4175,10 @@ class ExtensionInjectionHelper(
               }
               return port;
             },
-            create: function(opts, cb){ var t = { id: 1000, url: (opts && opts.url) || 'about:blank', active: true }; if (cb) cb(t); return Promise.resolve(t); },
-            update: function(id, opts, cb){ var t = { id: id || 1000, url: (opts && opts.url) || location.href, active: true }; if (cb) cb(t); return Promise.resolve(t); },
-            remove: function(id, cb){ if (cb) cb(); return Promise.resolve(); },
-            reload: function(id, opts, cb){ if (typeof opts === 'function') cb = opts; if (cb) cb(); return Promise.resolve(); },
+            create: function(opts, cb){ var t = { id: 1000, url: (opts && opts.url) || 'about:blank', active: true }; if (typeof cb === 'function') cb(t); return Promise.resolve(t); },
+            update: function(id, opts, cb){ if (typeof opts === 'function') { cb = opts; opts = {}; } var t = { id: id || 1000, url: (opts && opts.url) || location.href, active: true }; if (typeof cb === 'function') cb(t); return Promise.resolve(t); },
+            remove: function(id, cb){ if (typeof cb === 'function') cb(); return Promise.resolve(); },
+            reload: function(id, opts, cb){ if (typeof opts === 'function') cb = opts; if (typeof cb === 'function') cb(); return Promise.resolve(); },
             onUpdated: makeEvent(tabUpdatedListeners),
             onRemoved: noopEvent(),
             onCreated: noopEvent(),
@@ -3732,24 +4255,24 @@ class ExtensionInjectionHelper(
               }, Math.max(10, Math.min(delayMs, 2147483647)));
               alarmsMap[name] = entry;
             },
-            get: function(n, cb){ var a = alarmsMap[n] ? { name: alarmsMap[n].name, scheduledTime: alarmsMap[n].scheduledTime, periodInMinutes: alarmsMap[n].periodInMinutes } : null; if (cb) cb(a); return Promise.resolve(a); },
-            getAll: function(cb){ var list = Object.keys(alarmsMap).map(function(k){ return { name: alarmsMap[k].name, scheduledTime: alarmsMap[k].scheduledTime, periodInMinutes: alarmsMap[k].periodInMinutes }; }); if (cb) cb(list); return Promise.resolve(list); },
-            clear: function(n, cb){ var ex = alarmsMap[n]; if (ex) { if (ex.t1) clearTimeout(ex.t1); if (ex.t2) clearInterval(ex.t2); delete alarmsMap[n]; } if (cb) cb(Boolean(ex)); return Promise.resolve(Boolean(ex)); },
-            clearAll: function(cb){ Object.keys(alarmsMap).forEach(function(k){ if (alarmsMap[k].t1) clearTimeout(alarmsMap[k].t1); if (alarmsMap[k].t2) clearInterval(alarmsMap[k].t2); }); alarmsMap = {}; if (cb) cb(true); return Promise.resolve(true); },
+            get: function(n, cb){ var a = alarmsMap[n] ? { name: alarmsMap[n].name, scheduledTime: alarmsMap[n].scheduledTime, periodInMinutes: alarmsMap[n].periodInMinutes } : null; if (typeof cb === 'function') cb(a); return Promise.resolve(a); },
+            getAll: function(cb){ var list = Object.keys(alarmsMap).map(function(k){ return { name: alarmsMap[k].name, scheduledTime: alarmsMap[k].scheduledTime, periodInMinutes: alarmsMap[k].periodInMinutes }; }); if (typeof cb === 'function') cb(list); return Promise.resolve(list); },
+            clear: function(n, cb){ var ex = alarmsMap[n]; if (ex) { if (ex.t1) clearTimeout(ex.t1); if (ex.t2) clearInterval(ex.t2); delete alarmsMap[n]; } if (typeof cb === 'function') cb(Boolean(ex)); return Promise.resolve(Boolean(ex)); },
+            clearAll: function(cb){ Object.keys(alarmsMap).forEach(function(k){ if (alarmsMap[k].t1) clearTimeout(alarmsMap[k].t1); if (alarmsMap[k].t2) clearInterval(alarmsMap[k].t2); }); alarmsMap = {}; if (typeof cb === 'function') cb(true); return Promise.resolve(true); },
             onAlarm: makeEvent(alarmListeners)
           },
           scripting: {
             executeScript: function(injection, cb) {
               var tgt = (injection && injection.target) || {};
               var tabId = Number(tgt.tabId || 1000);
-              var sIdx = tabId >= 1000 ? (tabId - 1000) % 4 : 0;
+              var sIdx = resolveSlotFromTabId(tabId);
               var allFrames = Boolean(tgt.allFrames);
               var frameIdsJson = JSON.stringify(tgt.frameIds || []);
               var filesJson = JSON.stringify(injection && injection.files || []);
               var isFunc = Boolean(injection && typeof injection.func === 'function');
               var funcCode = isFunc ? injection.func.toString() : '';
               var argsJson = JSON.stringify((injection && injection.args) || []);
-              var reqId = 'sc_${safeSuffix}_' + (seq++);
+              var reqId = nextUid('sc');
               return new Promise(function(resolve) {
                 var done = false;
                 var finish = function(val) {
@@ -3758,7 +4281,7 @@ class ExtensionInjectionHelper(
                   delete pendingTabOrScriptReplies[reqId];
                   var out = Array.isArray(val) ? val : [];
                   resolve(out);
-                  if (cb) try { cb(out); } catch(e){}
+                  if (typeof cb === 'function') try { cb(out); } catch(e){}
                 };
                 pendingTabOrScriptReplies[reqId] = finish;
                 setTimeout(function(){ finish([]); }, 6000);
@@ -3771,16 +4294,16 @@ class ExtensionInjectionHelper(
             },
             insertCSS: function(injection, cb) {
               var tgt = (injection && injection.target) || {};
-              var sIdx = Number(tgt.tabId || 1000) >= 1000 ? (Number(tgt.tabId || 1000) - 1000) % 4 : 0;
+              var sIdx = resolveSlotFromTabId(tgt.tabId || 1000);
               if (B && typeof B.insertCssInTab === 'function') {
                 B.insertCssInTab(sIdx, JSON.stringify((injection && injection.files) || []), (injection && injection.css) || '');
               }
-              if (cb) cb();
+              if (typeof cb === 'function') cb();
               return Promise.resolve();
             },
             registerContentScripts: function(scripts, cb) {
               if (B && typeof B.registerContentScripts === 'function') B.registerContentScripts(JSON.stringify(scripts || []));
-              if (cb) cb();
+              if (typeof cb === 'function') cb();
               return Promise.resolve();
             },
             getRegisteredContentScripts: function(filterOrCb, maybeCb) {
@@ -3790,38 +4313,38 @@ class ExtensionInjectionHelper(
               if (B && typeof B.getRegisteredContentScripts === 'function') {
                 try { res = JSON.parse(B.getRegisteredContentScripts(f) || '[]'); } catch(_){}
               }
-              if (cb) cb(res);
+              if (typeof cb === 'function') cb(res);
               return Promise.resolve(res);
             },
             unregisterContentScripts: function(filter, cb) {
               if (typeof filter === 'function') { cb = filter; filter = {}; }
               if (B && typeof B.unregisterContentScripts === 'function') B.unregisterContentScripts(JSON.stringify(filter || {}));
-              if (cb) cb();
+              if (typeof cb === 'function') cb();
               return Promise.resolve();
             }
           },
           windows: {
-            getCurrent: function(cb){ var w = { id: 1, focused: true }; if (cb) cb(w); return Promise.resolve(w); },
-            getLastFocused: function(cb){ var w = { id: 1, focused: true }; if (cb) cb(w); return Promise.resolve(w); },
-            getAll: function(o, cb){ if (typeof o === 'function') cb = o; var a = [{ id: 1, focused: true }]; if (cb) cb(a); return Promise.resolve(a); },
+            getCurrent: function(o, cb){ if (typeof o === 'function') cb = o; var w = { id: 1, focused: true }; if (typeof cb === 'function') cb(w); return Promise.resolve(w); },
+            getLastFocused: function(o, cb){ if (typeof o === 'function') cb = o; var w = { id: 1, focused: true }; if (typeof cb === 'function') cb(w); return Promise.resolve(w); },
+            getAll: function(o, cb){ if (typeof o === 'function') cb = o; var a = [{ id: 1, focused: true }]; if (typeof cb === 'function') cb(a); return Promise.resolve(a); },
             onFocusChanged: noopEvent()
           },
           permissions: {
-            contains: function(p, cb){ if (cb) cb(true); return Promise.resolve(true); },
-            request: function(p, cb){ if (cb) cb(true); return Promise.resolve(true); },
-            getAll: function(cb){ var r = { origins: ['<all_urls>'], permissions: ['storage', 'scripting', 'alarms', 'tabs'] }; if (cb) cb(r); return Promise.resolve(r); },
-            remove: function(p, cb){ if (cb) cb(true); return Promise.resolve(true); }
+            contains: function(p, cb){ if (typeof cb === 'function') cb(true); return Promise.resolve(true); },
+            request: function(p, cb){ if (typeof cb === 'function') cb(true); return Promise.resolve(true); },
+            getAll: function(cb){ var r = { origins: ['<all_urls>'], permissions: ['storage', 'scripting', 'alarms', 'tabs', 'offscreen', 'declarativeNetRequest', 'webNavigation'] }; if (typeof cb === 'function') cb(r); return Promise.resolve(r); },
+            remove: function(p, cb){ if (typeof cb === 'function') cb(true); return Promise.resolve(true); }
           },
           notifications: {
-            create: function(a, b, cb){ if (typeof b === 'function') cb = b; if (cb) cb('n1'); return Promise.resolve('n1'); },
-            clear: function(id, cb){ if (cb) cb(true); return Promise.resolve(true); },
+            create: function(a, b, cb){ if (typeof b === 'function') cb = b; if (typeof cb === 'function') cb('n1'); return Promise.resolve('n1'); },
+            clear: function(id, cb){ if (typeof cb === 'function') cb(true); return Promise.resolve(true); },
             onClicked: noopEvent()
           },
           contextMenus: {
             create: function(){ return 'm1'; },
-            update: function(id, p, cb){ if (cb) cb(); return Promise.resolve(); },
-            remove: function(id, cb){ if (cb) cb(); return Promise.resolve(); },
-            removeAll: function(cb){ if (cb) cb(); return Promise.resolve(); },
+            update: function(id, p, cb){ if (typeof cb === 'function') cb(); return Promise.resolve(); },
+            remove: function(id, cb){ if (typeof cb === 'function') cb(); return Promise.resolve(); },
+            removeAll: function(cb){ if (typeof cb === 'function') cb(); return Promise.resolve(); },
             onClicked: noopEvent()
           },
           webNavigation: {
@@ -3831,7 +4354,7 @@ class ExtensionInjectionHelper(
             onDOMContentLoaded: makeEvent(webNavDomListeners),
             getAllFrames: function(d, cb){
               var tId = Number((d && d.tabId) || 1000);
-              var sIdx = tId >= 1000 ? (tId - 1000) % 4 : 0;
+              var sIdx = resolveSlotFromTabId(tId);
               var res = [{ frameId: 0, parentFrameId: -1, url: (B && B.getTabUrl) ? (B.getTabUrl(sIdx) || location.href) : location.href }];
               if (B && typeof B.getAllFrames === 'function') {
                 try {
@@ -3849,26 +4372,58 @@ class ExtensionInjectionHelper(
             onHeadersReceived: noopEvent(),
             onCompleted: noopEvent()
           },
-          declarativeNetRequest: {
-            updateDynamicRules: function(o, cb){ if (cb) cb(); return Promise.resolve(); },
-            getDynamicRules: function(cb){ if (cb) cb([]); return Promise.resolve([]); },
-            updateSessionRules: function(o, cb){ if (cb) cb(); return Promise.resolve(); },
-            getSessionRules: function(cb){ if (cb) cb([]); return Promise.resolve([]); },
-            updateEnabledRulesets: function(o, cb){ if (cb) cb(); return Promise.resolve(); },
-            getEnabledRulesets: function(cb){ if (cb) cb([]); return Promise.resolve([]); }
-          },
+          declarativeNetRequest: (function(){
+            var dynRules = [];
+            var sessRules = [];
+            var enabledSets = [];
+            var applyRuleDelta = function(cur, opts) {
+              var o = opts || {};
+              var rem = Array.isArray(o.removeRuleIds) ? o.removeRuleIds : [];
+              var next = cur.filter(function(r){ return rem.indexOf(r && r.id) < 0; });
+              if (Array.isArray(o.addRules)) next = next.concat(o.addRules);
+              return next;
+            };
+            var filterRules = function(cur, filterOrCb, maybeCb) {
+              var cb = typeof filterOrCb === 'function' ? filterOrCb : maybeCb;
+              var flt = (typeof filterOrCb === 'object' && filterOrCb) ? filterOrCb : {};
+              var ids = Array.isArray(flt.ruleIds) ? flt.ruleIds : null;
+              var out = ids ? cur.filter(function(r){ return ids.indexOf(r && r.id) >= 0; }) : cur.slice();
+              if (typeof cb === 'function') cb(out);
+              return Promise.resolve(out);
+            };
+            return {
+              updateDynamicRules: function(o, cb){ dynRules = applyRuleDelta(dynRules, o); if (typeof cb === 'function') cb(); return Promise.resolve(); },
+              getDynamicRules: function(f, cb){ return filterRules(dynRules, f, cb); },
+              updateSessionRules: function(o, cb){ sessRules = applyRuleDelta(sessRules, o); if (typeof cb === 'function') cb(); return Promise.resolve(); },
+              getSessionRules: function(f, cb){ return filterRules(sessRules, f, cb); },
+              updateEnabledRulesets: function(o, cb){
+                var dis = (o && Array.isArray(o.disableRulesetIds)) ? o.disableRulesetIds : [];
+                var en = (o && Array.isArray(o.enableRulesetIds)) ? o.enableRulesetIds : [];
+                enabledSets = enabledSets.filter(function(s){ return dis.indexOf(s) < 0; }).concat(en);
+                if (typeof cb === 'function') cb();
+                return Promise.resolve();
+              },
+              getEnabledRulesets: function(cb){ var r = enabledSets.slice(); if (typeof cb === 'function') cb(r); return Promise.resolve(r); }
+            };
+          })(),
           i18n: { getMessage: function(k){ return k; }, getUILanguage: function(){ return 'en-US'; } }
         };
 
         var actionApi = {
-          setBadgeText: function(o, cb){ if (cb) cb(); return Promise.resolve(); },
-          setBadgeBackgroundColor: function(o, cb){ if (cb) cb(); return Promise.resolve(); },
-          setBadgeTextColor: function(o, cb){ if (cb) cb(); return Promise.resolve(); },
-          setIcon: function(o, cb){ if (cb) cb(); return Promise.resolve(); },
-          setTitle: function(o, cb){ if (cb) cb(); return Promise.resolve(); },
-          getBadgeText: function(o, cb){ if (cb) cb(''); return Promise.resolve(''); },
-          enable: function(id, cb){ if (cb) cb(); return Promise.resolve(); },
-          disable: function(id, cb){ if (cb) cb(); return Promise.resolve(); },
+          setBadgeText: function(o, cb){ if (typeof cb === 'function') cb(); return Promise.resolve(); },
+          setBadgeBackgroundColor: function(o, cb){ if (typeof cb === 'function') cb(); return Promise.resolve(); },
+          getBadgeBackgroundColor: function(o, cb){ if (typeof o === 'function') cb = o; var c = [0, 0, 0, 0]; if (typeof cb === 'function') cb(c); return Promise.resolve(c); },
+          setBadgeTextColor: function(o, cb){ if (typeof cb === 'function') cb(); return Promise.resolve(); },
+          setIcon: function(o, cb){ if (typeof cb === 'function') cb(); return Promise.resolve(); },
+          setTitle: function(o, cb){ if (typeof cb === 'function') cb(); return Promise.resolve(); },
+          getTitle: function(o, cb){ if (typeof o === 'function') cb = o; if (typeof cb === 'function') cb(EXT_NAME); return Promise.resolve(EXT_NAME); },
+          setPopup: function(o, cb){ if (typeof cb === 'function') cb(); return Promise.resolve(); },
+          getPopup: function(o, cb){ if (typeof o === 'function') cb = o; if (typeof cb === 'function') cb(''); return Promise.resolve(''); },
+          getUserSettings: function(cb){ var u = { isOnToolbar: true }; if (typeof cb === 'function') cb(u); return Promise.resolve(u); },
+          openPopup: function(o, cb){ if (typeof o === 'function') cb = o; if (typeof cb === 'function') cb(); return Promise.resolve(); },
+          getBadgeText: function(o, cb){ if (typeof o === 'function') cb = o; if (typeof cb === 'function') cb(''); return Promise.resolve(''); },
+          enable: function(id, cb){ if (typeof id === 'function') cb = id; if (typeof cb === 'function') cb(); return Promise.resolve(); },
+          disable: function(id, cb){ if (typeof id === 'function') cb = id; if (typeof cb === 'function') cb(); return Promise.resolve(); },
           onClicked: noopEvent()
         };
         chromeObj.action = actionApi;
