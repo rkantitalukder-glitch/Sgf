@@ -73,6 +73,33 @@ class ExtensionEngineUnitTest {
         "https://www.google.com/recaptcha/enterprise/anchor?k=abc",
       )
     )
+    assertTrue(
+      ExtensionRepository.matchesGlobWithCaptchaAliases(
+        "*://*/recaptcha/api2/anchor*",
+        "https://recaptcha.net/recaptcha/enterprise/anchor?k=abc",
+      )
+    )
+    assertTrue(
+      ExtensionRepository.matchesGlobWithCaptchaAliases(
+        "*://www.google.com/recaptcha/api2/bframe*",
+        "https://www.recaptcha.net/recaptcha/enterprise/bframe?hl=en",
+      )
+    )
+    assertFalse(
+      ExtensionRepository.matchesGlobWithCaptchaAliases(
+        "*://*/recaptcha/api2/anchor*",
+        "https://auth.meta.com/checkpoints/",
+      )
+    )
+  }
+
+  @Test
+  fun computeFrameId_returns_zero_for_top_and_deterministic_subframe_id() {
+    assertEquals(0, ExtensionInjectionHelper.computeFrameId("https://auth.meta.com/", isTopFrame = true))
+    val subId1 = ExtensionInjectionHelper.computeFrameId("https://www.google.com/recaptcha/enterprise/bframe?hl=en", isTopFrame = false)
+    val subId2 = ExtensionInjectionHelper.computeFrameId("https://www.google.com/recaptcha/enterprise/bframe?hl=en", isTopFrame = false)
+    assertEquals(subId1, subId2)
+    assertTrue(subId1 in 100..900099)
   }
 
   @Test

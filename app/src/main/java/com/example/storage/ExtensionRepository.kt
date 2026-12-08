@@ -530,7 +530,7 @@ class ExtensionRepository(private val context: Context) {
         val includedByMatch = rule.matches.any { pattern -> matchesWithCaptchaAliases(pattern, url) }
         val excludedByMatch = rule.excludeMatches.any { matchGlobPattern(it, url) }
         val includedByGlob =
-          rule.includeGlobs.isEmpty() || rule.includeGlobs.any { matchWildcardGlob(it, url) }
+          rule.includeGlobs.isEmpty() || rule.includeGlobs.any { matchesGlobWithCaptchaAliases(it, url) }
         val excludedByGlob = rule.excludeGlobs.any { matchWildcardGlob(it, url) }
         if (includedByMatch && !excludedByMatch && includedByGlob && !excludedByGlob) {
           result.add(ext to rule)
@@ -650,6 +650,31 @@ class ExtensionRepository(private val context: Context) {
         }
       }
       return candidates.any { matchGlobPattern(it, url) }
+    }
+
+    fun matchesGlobWithCaptchaAliases(glob: String, url: String): Boolean {
+      if (matchWildcardGlob(glob, url)) return true
+      val candidates = LinkedHashSet<String>()
+      fun expandGlob(g: String) {
+        candidates.add(g)
+        if (g.contains("/recaptcha/api2", ignoreCase = true)) {
+          candidates.add(g.replace("/recaptcha/api2", "/recaptcha/enterprise", ignoreCase = true))
+        } else if (g.contains("/recaptcha/enterprise", ignoreCase = true)) {
+          candidates.add(g.replace("/recaptcha/enterprise", "/recaptcha/api2", ignoreCase = true))
+        }
+      }
+      expandGlob(glob)
+      val lower = glob.lowercase()
+      if (lower.contains("google.com") && lower.contains("recaptcha")) {
+        listOf("www.google.com", "google.com", "www.recaptcha.net", "recaptcha.net").forEach { hv ->
+          expandGlob(glob.replace(Regex("(?:www\\.)?(?:google\\.com|recaptcha\\.net)", RegexOption.IGNORE_CASE), hv))
+        }
+      } else if (lower.contains("recaptcha.net")) {
+        listOf("www.google.com", "google.com", "www.recaptcha.net", "recaptcha.net").forEach { hv ->
+          expandGlob(glob.replace(Regex("(?:www\\.)?(?:google\\.com|recaptcha\\.net)", RegexOption.IGNORE_CASE), hv))
+        }
+      }
+      return candidates.any { matchWildcardGlob(it, url) }
     }
 
     fun matchWildcardGlob(glob: String, url: String): Boolean {

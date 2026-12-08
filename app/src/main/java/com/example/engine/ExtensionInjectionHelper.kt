@@ -28,6 +28,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -91,11 +92,22 @@ class ExtensionInjectionHelper(
       if (js.isBlank()) return false
       return ES_MODULE_REGEX.containsMatchIn(stripCommentsAndStringsForModuleCheck(js))
     }
+
+    fun computeFrameId(url: String, isTopFrame: Boolean = false): Int {
+      if (isTopFrame) return 0
+      var hash = 0
+      for (ch in url) {
+        hash = ((hash shl 5) - hash) + ch.code
+      }
+      val absHash = if (hash == Int.MIN_VALUE) 0 else kotlin.math.abs(hash)
+      return (absHash % 900000) + 100
+    }
   }
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val extStorageDir = File(context.filesDir, "user_ext_storage").apply { mkdirs() }
   private val extStores = ConcurrentHashMap<String, ConcurrentHashMap<String, String>>()
+  private val extSessionStores = ConcurrentHashMap<String, ConcurrentHashMap<String, String>>()
 
   private val bgContainer = FrameLayout(context)
   private val bgWebViews = ConcurrentHashMap<String, WebView>()
@@ -111,6 +123,25 @@ class ExtensionInjectionHelper(
   private val activeSlotIndex = AtomicInteger(0)
   private val slotUserAgents = Array(4) { "" }
   private var activePopupRef: WeakReference<Pair<String, WebView>>? = null
+
+  private data class SubframeMeta(
+    val frameId: Int,
+    val url: String,
+    val updatedAt: Long,
+  )
+
+  private data class FrameMailboxEvent(
+    val seq: Long,
+    val act: String,
+    val extId: String,
+    val a: String,
+    val b: String,
+    val c: String,
+  )
+
+  private val slotFrames = Array(4) { ConcurrentHashMap<Int, SubframeMeta>() }
+  private val frameEventSeq = AtomicLong(1L)
+  private val slotFrameEvents = Array(4) { ConcurrentLinkedQueue<FrameMailboxEvent>() }
 
   private data class PendingBgMessage(
     val slotIndex: Int,
@@ -140,6 +171,7 @@ class ExtensionInjectionHelper(
   private val resolvedPageReplies = ConcurrentHashMap<String, String>()
   private val resolvedFetchReplies = ConcurrentHashMap<String, String>()
   private val tabReplyTargets = ConcurrentHashMap<String, String>() // reqId -> extId
+  private val activeTabPortIds = ConcurrentHashMap<String, Int>() // portId -> slotIndex
 
   var onExtensionLog: ((slotIndex: Int, message: String) -> Unit)? = null
 
@@ -180,6 +212,50 @@ class ExtensionInjectionHelper(
     if (slotIndex in slotUserAgents.indices && userAgent.isNotBlank()) {
       slotUserAgents[slotIndex] = userAgent
     }
+  }
+
+  fun clearSlotFrames(slotIndex: Int) {
+    if (slotIndex in slotFrames.indices) {
+      slotFrames[slotIndex].clear()
+    }
+    if (slotIndex in slotFrameEvents.indices) {
+      slotFrameEvents[slotIndex].clear()
+    }
+  }
+
+  private fun recordAndNotifySubframe(slotIndex: Int, url: String) {
+    if (slotIndex !in slotFrames.indices || !url.startsWith("http")) return
+    val frameId = computeFrameId(url, isTopFrame = false)
+    slotFrames[slotIndex][frameId] = SubframeMeta(frameId, url, System.currentTimeMillis())
+    val tabId = 1000 + slotIndex
+    val js =
+      "window.__userExtNotifySubframeNav && window.__userExtNotifySubframeNav($tabId, $frameId, ${JSONObject.quote(url)});"
+    for (wv in bgWebViews.values) {
+      wv.post { wv.evaluateJavascript(js, null) }
+    }
+    for (wv in offscreenWebViews.values) {
+      wv.post { wv.evaluateJavascript(js, null) }
+    }
+    activePopupRef?.get()?.second?.let { pwv ->
+      pwv.post { pwv.evaluateJavascript(js, null) }
+    }
+  }
+
+  private fun enqueueFrameEvent(
+    slotIndex: Int,
+    act: String,
+    extId: String,
+    p1: String,
+    p2: String = "",
+    p3: String = "",
+  ): Long {
+    val seq = frameEventSeq.incrementAndGet()
+    if (slotIndex in slotFrameEvents.indices) {
+      val q = slotFrameEvents[slotIndex]
+      q.add(FrameMailboxEvent(seq, act, extId, p1, p2, p3))
+      while (q.size > 120) q.poll()
+    }
+    return seq
   }
 
   fun notifyTabUpdated(slotIndex: Int, status: String, url: String) {
@@ -479,9 +555,31 @@ class ExtensionInjectionHelper(
 
     val bytes = extensionRepo.readExtensionBytes(ext, relPath) ?: return null
     val mime = guessMimeType(relPath)
+    val finalBytes =
+      if (mime == "text/html") {
+        val rawHtml =
+          bytes.toString(Charsets.UTF_8)
+            .replace(
+              Regex("<meta[^>]*http-equiv\\s*=\\s*[\"']?Content-Security-Policy[\"']?[^>]*>", RegexOption.IGNORE_CASE),
+              "",
+            )
+        val shimTag =
+          "<script>${safeInlineScript(buildExtensionShimJs(ext, isBackground = false, isExtContext = true, slotIndex = -1))}</script>"
+        val headRegex = Regex("<head(?:\\s[^>]*)?>", RegexOption.IGNORE_CASE)
+        val headMatch = headRegex.find(rawHtml)
+        val patched =
+          if (headMatch != null) {
+            rawHtml.replaceRange(headMatch.range, "${headMatch.value}$shimTag")
+          } else {
+            "$shimTag$rawHtml"
+          }
+        patched.toByteArray(Charsets.UTF_8)
+      } else {
+        bytes
+      }
     val encoding = if (mime.startsWith("text/") || mime == "application/javascript" || mime == "application/json") "UTF-8" else null
-    val fullHeaders = corsHeaders + ("Content-Length" to bytes.size.toString())
-    return WebResourceResponse(mime, encoding, 200, "OK", fullHeaders, ByteArrayInputStream(bytes))
+    val fullHeaders = corsHeaders + ("Content-Length" to finalBytes.size.toString())
+    return WebResourceResponse(mime, encoding, 200, "OK", fullHeaders, ByteArrayInputStream(finalBytes))
   }
 
   fun injectMatchingScripts(webView: WebView, url: String, runAt: String, slotIndex: Int) {
@@ -815,6 +913,10 @@ class ExtensionInjectionHelper(
             }
         }
 
+        if (allFrameRules.isNotEmpty() || isDocPath) {
+          recordAndNotifySubframe(slotIndex, finalUrl)
+        }
+
         WebResourceResponse(
           "text/html",
           "UTF-8",
@@ -1055,8 +1157,10 @@ class ExtensionInjectionHelper(
     }
   }
 
-  private fun performStorageGet(extId: String, keysJson: String): String {
-    val map = getExtStore(extId)
+  private fun getSessionStore(extId: String): ConcurrentHashMap<String, String> =
+    extSessionStores.getOrPut(extId) { ConcurrentHashMap() }
+
+  private fun performStorageGetFromMap(map: ConcurrentHashMap<String, String>, keysJson: String): String {
     val out = JSONObject()
     val trimmed = keysJson.trim()
     if (trimmed == "null" || trimmed.isEmpty()) {
@@ -1084,6 +1188,12 @@ class ExtensionInjectionHelper(
     return out.toString()
   }
 
+  private fun performStorageGet(extId: String, keysJson: String): String =
+    performStorageGetFromMap(getExtStore(extId), keysJson)
+
+  private fun performSessionStorageGet(extId: String, keysJson: String): String =
+    performStorageGetFromMap(getSessionStore(extId), keysJson)
+
   private fun performStorageSet(extId: String, objJson: String) {
     val map = getExtStore(extId)
     val obj = runCatching { JSONObject(objJson) }.getOrNull() ?: return
@@ -1103,7 +1213,28 @@ class ExtensionInjectionHelper(
       changes.put(k, changeEntry)
     }
     persistExtStore(extId, map)
-    broadcastStorageChanged(extId, changes.toString())
+    broadcastStorageChanged(extId, changes.toString(), "local")
+  }
+
+  private fun performSessionStorageSet(extId: String, objJson: String) {
+    val map = getSessionStore(extId)
+    val obj = runCatching { JSONObject(objJson) }.getOrNull() ?: return
+    val changes = JSONObject()
+    val it = obj.keys()
+    while (it.hasNext()) {
+      val k = it.next()
+      val v = obj.get(k)
+      val oldRaw = map[k]
+      val newSerialized = if (v is String) JSONObject.quote(v) else v.toString()
+      map[k] = newSerialized
+      val changeEntry =
+        JSONObject().apply {
+          if (oldRaw != null) put("oldValue", parseVal(oldRaw))
+          put("newValue", v)
+        }
+      changes.put(k, changeEntry)
+    }
+    broadcastStorageChanged(extId, changes.toString(), "session")
   }
 
   private fun performStorageRemove(extId: String, keysJson: String) {
@@ -1118,7 +1249,21 @@ class ExtensionInjectionHelper(
       }
     }
     persistExtStore(extId, map)
-    broadcastStorageChanged(extId, changes.toString())
+    broadcastStorageChanged(extId, changes.toString(), "local")
+  }
+
+  private fun performSessionStorageRemove(extId: String, keysJson: String) {
+    val map = getSessionStore(extId)
+    val arr = runCatching { JSONArray(keysJson) }.getOrNull() ?: return
+    val changes = JSONObject()
+    for (i in 0 until arr.length()) {
+      val k = arr.optString(i)
+      val oldRaw = map.remove(k)
+      if (oldRaw != null) {
+        changes.put(k, JSONObject().apply { put("oldValue", parseVal(oldRaw)) })
+      }
+    }
+    broadcastStorageChanged(extId, changes.toString(), "session")
   }
 
   private fun performStorageClear(extId: String) {
@@ -1130,7 +1275,19 @@ class ExtensionInjectionHelper(
     map.clear()
     persistExtStore(extId, map)
     if (changes.length() > 0) {
-      broadcastStorageChanged(extId, changes.toString())
+      broadcastStorageChanged(extId, changes.toString(), "local")
+    }
+  }
+
+  private fun performSessionStorageClear(extId: String) {
+    val map = getSessionStore(extId)
+    val changes = JSONObject()
+    for ((k, oldRaw) in map) {
+      changes.put(k, JSONObject().apply { put("oldValue", parseVal(oldRaw)) })
+    }
+    map.clear()
+    if (changes.length() > 0) {
+      broadcastStorageChanged(extId, changes.toString(), "session")
     }
   }
 
@@ -1140,13 +1297,19 @@ class ExtensionInjectionHelper(
     p1: String,
     p2: String = "",
     p3: String = "",
+    evSeq: Long = 0L,
   ): String {
     return """
-      (function(act, eid, a, b, c){
-        if (act === 'storage' && window.__userExtNotifyStorageChanged) window.__userExtNotifyStorageChanged(eid, a);
+      (function(act, eid, a, b, c, seqId){
+        if (seqId > 0) {
+          window.__metaExtSeenEvSeq = window.__metaExtSeenEvSeq || {};
+          window.__metaExtSeenEvSeq[seqId] = true;
+        }
+        if (act === 'storage' && window.__userExtNotifyStorageChanged) window.__userExtNotifyStorageChanged(eid, a, b);
         if (act === 'resolve' && window.__userExtResolvePageMsg) window.__userExtResolvePageMsg(eid, a, b);
         if (act === 'fetchResolve' && window.__userExtResolvePageFetch) window.__userExtResolvePageFetch(eid, a, b);
         if (act === 'contentMsg' && window.__userExtDispatchToContent) window.__userExtDispatchToContent(eid, a, b, c);
+        if (act === 'portConnect' && window.__userExtOnPortConnectFromBg) window.__userExtOnPortConnectFromBg(eid, a, b, c);
         if (act === 'portMsg' && window.__userExtOnPortMessageFromBg) window.__userExtOnPortMessageFromBg(eid, a, b);
         if (act === 'portDisc' && window.__userExtOnPortDisconnectFromBg) window.__userExtOnPortDisconnectFromBg(eid, a);
         if (act === 'execScript' && window.__userExtExecScriptFromBg) window.__userExtExecScriptFromBg(eid, a, b, c);
@@ -1154,20 +1317,20 @@ class ExtensionInjectionHelper(
           try {
             for (var i = 0; i < win.frames.length; i++) {
               try {
-                win.frames[i].postMessage({ __metaExtForward: act, extId: eid, a: a, b: b, c: c }, '*');
+                win.frames[i].postMessage({ __metaExtForward: act, extId: eid, a: a, b: b, c: c, evSeq: seqId }, '*');
                 relay(win.frames[i]);
               } catch(e){}
             }
           } catch(e){}
         }
         relay(window);
-      })(${JSONObject.quote(action)}, ${JSONObject.quote(extId)}, ${JSONObject.quote(p1)}, ${JSONObject.quote(p2)}, ${JSONObject.quote(p3)});
+      })(${JSONObject.quote(action)}, ${JSONObject.quote(extId)}, ${JSONObject.quote(p1)}, ${JSONObject.quote(p2)}, ${JSONObject.quote(p3)}, $evSeq);
     """.trimIndent()
   }
 
-  private fun broadcastStorageChanged(extId: String, changesJson: String) {
+  private fun broadcastStorageChanged(extId: String, changesJson: String, area: String = "local") {
     val bgJs =
-      "window.__userExtNotifyStorageChanged && window.__userExtNotifyStorageChanged(${JSONObject.quote(extId)}, ${JSONObject.quote(changesJson)});"
+      "window.__userExtNotifyStorageChanged && window.__userExtNotifyStorageChanged(${JSONObject.quote(extId)}, ${JSONObject.quote(changesJson)}, ${JSONObject.quote(area)});"
     bgWebViews[extId]?.let { wv -> wv.post { wv.evaluateJavascript(bgJs, null) } }
     offscreenWebViews[extId]?.let { wv -> wv.post { wv.evaluateJavascript(bgJs, null) } }
     activePopupRef?.get()?.let { (pExtId, pwv) ->
@@ -1175,9 +1338,10 @@ class ExtensionInjectionHelper(
         pwv.post { pwv.evaluateJavascript(bgJs, null) }
       }
     }
-    val pageJs = broadcastToFramesJs("storage", extId, changesJson)
-    for (ref in pageWebViewRefs) {
-      val wv = ref?.get() ?: continue
+    for (idx in pageWebViewRefs.indices) {
+      val wv = pageWebViewRefs[idx]?.get() ?: continue
+      val evSeq = enqueueFrameEvent(idx, "storage", extId, changesJson, area)
+      val pageJs = broadcastToFramesJs("storage", extId, changesJson, area, "", evSeq)
       wv.post { wv.evaluateJavascript(pageJs, null) }
     }
   }
@@ -1267,7 +1431,8 @@ class ExtensionInjectionHelper(
     val bgWv = bgWebViews[extId]
     val offWv = offscreenWebViews[extId]
     val isBgReady = bgWv != null && bgReadyFlags[extId] == true
-    if (!isBgReady && offWv == null) {
+    val isTabPort = activeTabPortIds.containsKey(portId)
+    if (!isBgReady && offWv == null && !isTabPort) {
       pendingBgPorts.getOrPut(extId) { ConcurrentLinkedQueue() }
         .add(PendingBgPortEvent("msg", portId, -1, msgJson, ""))
       return
@@ -1276,13 +1441,19 @@ class ExtensionInjectionHelper(
       "window.__userExtOnPortMessage && window.__userExtOnPortMessage(${JSONObject.quote(portId)}, ${JSONObject.quote(msgJson)});"
     if (bgWv != null && isBgReady) bgWv.post { bgWv.evaluateJavascript(callJs, null) }
     offWv?.let { it.post { it.evaluateJavascript(callJs, null) } }
+    if (isTabPort) {
+      activePopupRef?.get()?.let { (pExtId, pwv) ->
+        if (pExtId == extId) pwv.post { pwv.evaluateJavascript(callJs, null) }
+      }
+    }
   }
 
   private fun dispatchPortDisconnectToBg(extId: String, portId: String) {
     val bgWv = bgWebViews[extId]
     val offWv = offscreenWebViews[extId]
     val isBgReady = bgWv != null && bgReadyFlags[extId] == true
-    if (!isBgReady && offWv == null) {
+    val isTabPort = activeTabPortIds.remove(portId) != null
+    if (!isBgReady && offWv == null && !isTabPort) {
       pendingBgPorts.getOrPut(extId) { ConcurrentLinkedQueue() }
         .add(PendingBgPortEvent("disc", portId, -1, "", ""))
       return
@@ -1291,6 +1462,11 @@ class ExtensionInjectionHelper(
       "window.__userExtOnPortDisconnect && window.__userExtOnPortDisconnect(${JSONObject.quote(portId)});"
     if (bgWv != null && isBgReady) bgWv.post { bgWv.evaluateJavascript(callJs, null) }
     offWv?.let { it.post { it.evaluateJavascript(callJs, null) } }
+    if (isTabPort) {
+      activePopupRef?.get()?.let { (pExtId, pwv) ->
+        if (pExtId == extId) pwv.post { pwv.evaluateJavascript(callJs, null) }
+      }
+    }
   }
 
   private fun onWorkerReply(extId: String, slotIndex: Int, reqId: String, replyJson: String) {
@@ -1316,7 +1492,8 @@ class ExtensionInjectionHelper(
     if (slotIndex in pageWebViewRefs.indices) {
       evictOldEntries(resolvedPageReplies)
       resolvedPageReplies[reqId] = replyJson
-      val pageJs = broadcastToFramesJs("resolve", extId, reqId, replyJson)
+      val evSeq = enqueueFrameEvent(slotIndex, "resolve", extId, reqId, replyJson)
+      val pageJs = broadcastToFramesJs("resolve", extId, reqId, replyJson, "", evSeq)
       pageWebViewRefs[slotIndex]?.get()?.let { wv ->
         wv.post { wv.evaluateJavascript(pageJs, null) }
       }
@@ -1410,6 +1587,48 @@ class ExtensionInjectionHelper(
     fun storageClear(extId: String) = performStorageClear(extId)
 
     @JavascriptInterface
+    fun sessionStorageGet(extId: String, keysJson: String): String = performSessionStorageGet(extId, keysJson)
+
+    @JavascriptInterface
+    fun sessionStorageSet(extId: String, objJson: String) = performSessionStorageSet(extId, objJson)
+
+    @JavascriptInterface
+    fun sessionStorageRemove(extId: String, keysJson: String) = performSessionStorageRemove(extId, keysJson)
+
+    @JavascriptInterface
+    fun sessionStorageClear(extId: String) = performSessionStorageClear(extId)
+
+    @JavascriptInterface
+    fun getLatestEventSeq(slotIndex: Int): Long {
+      if (slotIndex in slotFrameEvents.indices) {
+        val lastSeq = slotFrameEvents[slotIndex].lastOrNull()?.seq
+        if (lastSeq != null) return lastSeq
+      }
+      return frameEventSeq.get()
+    }
+
+    @JavascriptInterface
+    fun pollEvents(slotIndex: Int, afterSeq: Long): String {
+      if (slotIndex !in slotFrameEvents.indices) return "[]"
+      val arr = JSONArray()
+      for (ev in slotFrameEvents[slotIndex]) {
+        if (ev.seq > afterSeq) {
+          arr.put(
+            JSONObject().apply {
+              put("seq", ev.seq)
+              put("act", ev.act)
+              put("extId", ev.extId)
+              put("a", ev.a)
+              put("b", ev.b)
+              put("c", ev.c)
+            }
+          )
+        }
+      }
+      return arr.toString()
+    }
+
+    @JavascriptInterface
     fun sendToBackground(extId: String, slotIndex: Int, reqId: String, msgJson: String) {
       dispatchMessageToBackground(extId, slotIndex, reqId, msgJson, "", -1)
     }
@@ -1498,7 +1717,8 @@ class ExtensionInjectionHelper(
         evictOldEntries(resolvedFetchReplies)
         resolvedFetchReplies[reqId] = resultJson
         val idx = if (slotIndex in pageWebViewRefs.indices) slotIndex else resolveActiveSlot()
-        val pageJs = broadcastToFramesJs("fetchResolve", extId, reqId, resultJson)
+        val evSeq = enqueueFrameEvent(idx, "fetchResolve", extId, reqId, resultJson)
+        val pageJs = broadcastToFramesJs("fetchResolve", extId, reqId, resultJson, "", evSeq)
         pageWebViewRefs.getOrNull(idx)?.get()?.let { wv ->
           wv.post { wv.evaluateJavascript(pageJs, null) }
         }
@@ -1527,6 +1747,18 @@ class ExtensionInjectionHelper(
     fun storageClear() = performStorageClear(extId)
 
     @JavascriptInterface
+    fun sessionStorageGet(keysJson: String): String = performSessionStorageGet(extId, keysJson)
+
+    @JavascriptInterface
+    fun sessionStorageSet(objJson: String) = performSessionStorageSet(extId, objJson)
+
+    @JavascriptInterface
+    fun sessionStorageRemove(keysJson: String) = performSessionStorageRemove(extId, keysJson)
+
+    @JavascriptInterface
+    fun sessionStorageClear() = performSessionStorageClear(extId)
+
+    @JavascriptInterface
     fun readAssetText(relPath: String): String {
       val ext = extensionRepo.extensions.value.firstOrNull { it.id == extId } ?: return ""
       return extensionRepo.readExtensionFile(ext, relPath).orEmpty()
@@ -1535,6 +1767,33 @@ class ExtensionInjectionHelper(
     @JavascriptInterface
     fun getTabUrl(slotIndex: Int): String {
       return if (slotIndex in pageUrlRefs.indices) pageUrlRefs[slotIndex] else ""
+    }
+
+    @JavascriptInterface
+    fun getAllFrames(tabId: Int): String {
+      val slot = if (tabId >= 1000) (tabId - 1000) % 4 else resolveActiveSlot()
+      val arr = JSONArray()
+      val mainUrl = if (slot in pageUrlRefs.indices) pageUrlRefs[slot] else "about:blank"
+      arr.put(
+        JSONObject().apply {
+          put("frameId", 0)
+          put("parentFrameId", -1)
+          put("url", mainUrl)
+        }
+      )
+      if (slot in slotFrames.indices) {
+        val sorted = slotFrames[slot].values.sortedBy { it.updatedAt }
+        for (sf in sorted) {
+          arr.put(
+            JSONObject().apply {
+              put("frameId", sf.frameId)
+              put("parentFrameId", 0)
+              put("url", sf.url)
+            }
+          )
+        }
+      }
+      return arr.toString()
     }
 
     @JavascriptInterface
@@ -1583,6 +1842,28 @@ class ExtensionInjectionHelper(
     }
 
     @JavascriptInterface
+    fun portConnectToTab(
+      slotIndex: Int,
+      portId: String,
+      portName: String,
+      frameId: Int,
+      senderUrl: String,
+    ) {
+      val idx = if (slotIndex in pageWebViewRefs.indices) slotIndex else resolveActiveSlot()
+      activeTabPortIds[portId] = idx
+      val targetWv = pageWebViewRefs.getOrNull(idx)?.get() ?: return
+      val metaJson =
+        JSONObject().apply {
+          put("frameId", frameId)
+          put("senderUrl", senderUrl)
+          put("tabId", 1000 + idx)
+        }.toString()
+      val evSeq = enqueueFrameEvent(idx, "portConnect", extId, portId, portName, metaJson)
+      val js = broadcastToFramesJs("portConnect", extId, portId, portName, metaJson, evSeq)
+      targetWv.post { targetWv.evaluateJavascript(js, null) }
+    }
+
+    @JavascriptInterface
     fun portPostMessage(portId: String, msgJson: String) {
       dispatchPortMsgToBg(extId, portId, msgJson)
     }
@@ -1594,9 +1875,12 @@ class ExtensionInjectionHelper(
 
     @JavascriptInterface
     fun portPostMessageFromBg(slotIndex: Int, portId: String, msgJson: String) {
-      if (slotIndex in pageWebViewRefs.indices) {
-        val targetWv = pageWebViewRefs[slotIndex]?.get() ?: return
-        val js = broadcastToFramesJs("portMsg", extId, portId, msgJson)
+      val resolvedSlot =
+        if (slotIndex in pageWebViewRefs.indices) slotIndex else (activeTabPortIds[portId] ?: -1)
+      if (resolvedSlot in pageWebViewRefs.indices) {
+        val targetWv = pageWebViewRefs[resolvedSlot]?.get() ?: return
+        val evSeq = enqueueFrameEvent(resolvedSlot, "portMsg", extId, portId, msgJson)
+        val js = broadcastToFramesJs("portMsg", extId, portId, msgJson, "", evSeq)
         targetWv.post { targetWv.evaluateJavascript(js, null) }
       } else {
         val js =
@@ -1611,9 +1895,13 @@ class ExtensionInjectionHelper(
 
     @JavascriptInterface
     fun portDisconnectFromBg(slotIndex: Int, portId: String) {
-      if (slotIndex in pageWebViewRefs.indices) {
-        val targetWv = pageWebViewRefs[slotIndex]?.get() ?: return
-        val js = broadcastToFramesJs("portDisc", extId, portId)
+      val removedSlot = activeTabPortIds.remove(portId)
+      val resolvedSlot =
+        if (slotIndex in pageWebViewRefs.indices) slotIndex else (removedSlot ?: -1)
+      if (resolvedSlot in pageWebViewRefs.indices) {
+        val targetWv = pageWebViewRefs[resolvedSlot]?.get() ?: return
+        val evSeq = enqueueFrameEvent(resolvedSlot, "portDisc", extId, portId)
+        val js = broadcastToFramesJs("portDisc", extId, portId, "", "", evSeq)
         targetWv.post { targetWv.evaluateJavascript(js, null) }
       } else {
         val js =
@@ -1640,7 +1928,8 @@ class ExtensionInjectionHelper(
         return
       }
       if (reqId.isNotBlank()) tabReplyTargets[reqId] = extId
-      val js = broadcastToFramesJs("contentMsg", extId, msgJson, reqId, frameId.toString())
+      val evSeq = enqueueFrameEvent(idx, "contentMsg", extId, msgJson, reqId, frameId.toString())
+      val js = broadcastToFramesJs("contentMsg", extId, msgJson, reqId, frameId.toString(), evSeq)
       targetWv.post { targetWv.evaluateJavascript(js, null) }
     }
 
@@ -1700,7 +1989,8 @@ class ExtensionInjectionHelper(
           put("moduleUrls", moduleUrls)
         }.toString()
       val sanitizedCode = codeToRun.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
-      val js = broadcastToFramesJs("execScript", extId, reqId, sanitizedCode, optsJson)
+      val evSeq = enqueueFrameEvent(idx, "execScript", extId, reqId, sanitizedCode, optsJson)
+      val js = broadcastToFramesJs("execScript", extId, reqId, sanitizedCode, optsJson, evSeq)
       targetWv.post { targetWv.evaluateJavascript(js, null) }
     }
 
@@ -1906,12 +2196,23 @@ class ExtensionInjectionHelper(
               else if (G && G.logMsg) G.logMsg(SLOT_IDX, EXT_NAME, String(msg));
             } catch(e){}
           };
+          var isOurExtError = function(text) {
+            if (IS_EXT_CTX) return true;
+            var s = String(text || '');
+            return s.indexOf('ext-' + EXT_ID + '.local') >= 0 || s.indexOf('chrome-extension://' + EXT_ID) >= 0;
+          };
           window.addEventListener('error', function(ev) {
-            if (ev && ev.message) reportErr('JS error: ' + ev.message);
+            if (!ev || !ev.message) return;
+            var src = String(ev.filename || '') + ' ' + String((ev.error && ev.error.stack) || '');
+            if (!isOurExtError(src)) return;
+            reportErr('JS error: ' + ev.message);
           });
           window.addEventListener('unhandledrejection', function(ev) {
             var reason = ev && ev.reason;
-            if (reason) reportErr('Promise error: ' + (reason.message || reason));
+            if (!reason) return;
+            var txt = String((reason && reason.stack) || (reason && reason.message) || reason);
+            if (!isOurExtError(txt)) return;
+            reportErr('Promise error: ' + (reason.message || reason));
           });
         }
 
@@ -1931,7 +2232,6 @@ class ExtensionInjectionHelper(
         var pendingMsgs = {};
         var pendingTabOrScriptReplies = {};
         var activePorts = {};
-        var memSessionStore = {};
         var seq = 1;
 
         function makeEvent(list) {
@@ -2326,17 +2626,35 @@ class ExtensionInjectionHelper(
           if (typeof prevResolvePageFetch === 'function') prevResolvePageFetch(targetExtId, reqId, json);
         };
 
+        function handleIncomingPortConnectFromBg(portId, portName, metaJson) {
+          try {
+            var meta = JSON.parse(metaJson || '{}');
+            var tf = (meta.frameId !== undefined && meta.frameId !== null) ? Number(meta.frameId) : -1;
+            if (tf >= 0 && tf !== MY_FRAME_ID) return;
+            var senderObj = {
+              id: EXT_ID,
+              url: meta.senderUrl || ('https://ext-' + EXT_ID + '.local/'),
+              frameId: 0
+            };
+            var p = createLocalPortObj(portId, portName || 'tabPort', senderObj, false);
+            for (var i = 0; i < portListeners.length; i++) {
+              try { portListeners[i](p); } catch(e){}
+            }
+          } catch(e){}
+        }
+
         var prevStorageChanged = window.__userExtNotifyStorageChanged;
-        window.__userExtNotifyStorageChanged = function(targetExtId, changesJson) {
+        window.__userExtNotifyStorageChanged = function(targetExtId, changesJson, areaName) {
           if (targetExtId === EXT_ID) {
             try {
               var ch = JSON.parse(changesJson || '{}');
+              var area = areaName || 'local';
               for (var i = 0; i < storageListeners.length; i++) {
-                try { storageListeners[i](ch, 'local'); } catch(e){}
+                try { storageListeners[i](ch, area); } catch(e){}
               }
             } catch(e){}
           }
-          if (typeof prevStorageChanged === 'function') prevStorageChanged(targetExtId, changesJson);
+          if (typeof prevStorageChanged === 'function') prevStorageChanged(targetExtId, changesJson, areaName);
         };
 
         var prevDispatchContent = window.__userExtDispatchToContent;
@@ -2349,6 +2667,14 @@ class ExtensionInjectionHelper(
             } catch(e){}
           }
           if (typeof prevDispatchContent === 'function') prevDispatchContent(targetExtId, msgJson, reqId, frameIdStr);
+        };
+
+        var prevPortConnectBg = window.__userExtOnPortConnectFromBg;
+        window.__userExtOnPortConnectFromBg = function(targetExtId, portId, portName, metaJson) {
+          if (targetExtId === EXT_ID) {
+            handleIncomingPortConnectFromBg(portId, portName, metaJson);
+          }
+          if (typeof prevPortConnectBg === 'function') prevPortConnectBg(targetExtId, portId, portName, metaJson);
         };
 
         var prevPortMsgBg = window.__userExtOnPortMessageFromBg;
@@ -2375,44 +2701,71 @@ class ExtensionInjectionHelper(
           if (typeof prevExecBg === 'function') prevExecBg(targetExtId, reqId, code, optsJson);
         };
 
+        var seenEvMap = window.__metaExtSeenEvSeq = window.__metaExtSeenEvSeq || {};
+        function handleMetaExtForwardEvent(d) {
+          if (!d || d.extId !== EXT_ID) return;
+          var evSeq = Number(d.evSeq || d.seq || 0);
+          if (evSeq > 0) {
+            if (seenEvMap[evSeq]) return;
+            seenEvMap[evSeq] = true;
+          }
+          var act = d.__metaExtForward || d.act;
+          if (act === 'resolve' && pendingMsgs[d.a]) {
+            var cb = pendingMsgs[d.a];
+            delete pendingMsgs[d.a];
+            try {
+              var parsed = (d.b === undefined || d.b === '' || d.b === 'null') ? undefined : JSON.parse(d.b);
+              cb(parsed);
+            } catch(e){ cb(undefined); }
+          } else if (act === 'fetchResolve' && pendingFetch[d.a]) {
+            window.__userExtResolvePageFetch(EXT_ID, d.a, d.b);
+          } else if (act === 'storage') {
+            window.__userExtNotifyStorageChanged(EXT_ID, d.a, d.b || 'local');
+          } else if (act === 'contentMsg') {
+            try {
+              var cm = JSON.parse(d.a || '{}');
+              var tf = (d.c !== undefined && d.c !== '') ? Number(d.c) : -1;
+              dispatchToLocalListeners(cm, { id: EXT_ID }, d.b || '', tf);
+            } catch(e){}
+          } else if (act === 'portConnect') {
+            handleIncomingPortConnectFromBg(d.a, d.b, d.c);
+          } else if (act === 'portMsg' && activePorts[d.a]) {
+            try { activePorts[d.a].__deliverMsg(JSON.parse(d.b || 'null')); } catch(e){}
+          } else if (act === 'portDisc' && activePorts[d.a]) {
+            try { activePorts[d.a].__deliverDisconnect(); } catch(e){}
+          } else if (act === 'execScript') {
+            handleIncomingContentExec(d.a, d.b, d.c);
+          }
+        }
+
         if (!window['__metaExtMsgRelay_' + EXT_ID]) {
           window['__metaExtMsgRelay_' + EXT_ID] = true;
           window.addEventListener('message', function(ev) {
             var d = ev && ev.data;
             if (!d || !d.__metaExtForward || d.extId !== EXT_ID) return;
-            if (d.__metaExtForward === 'resolve' && pendingMsgs[d.a]) {
-              var cb = pendingMsgs[d.a];
-              delete pendingMsgs[d.a];
-              try {
-                var parsed = (d.b === undefined || d.b === '' || d.b === 'null') ? undefined : JSON.parse(d.b);
-                cb(parsed);
-              } catch(e){ cb(undefined); }
-            } else if (d.__metaExtForward === 'fetchResolve' && pendingFetch[d.a]) {
-              window.__userExtResolvePageFetch(EXT_ID, d.a, d.b);
-            } else if (d.__metaExtForward === 'storage') {
-              try {
-                var ch = JSON.parse(d.a || '{}');
-                for (var i = 0; i < storageListeners.length; i++) {
-                  try { storageListeners[i](ch, 'local'); } catch(e){}
-                }
-              } catch(e){}
-            } else if (d.__metaExtForward === 'contentMsg') {
-              try {
-                var cm = JSON.parse(d.a || '{}');
-                var tf = (d.c !== undefined && d.c !== '') ? Number(d.c) : -1;
-                dispatchToLocalListeners(cm, { id: EXT_ID }, d.b || '', tf);
-              } catch(e){}
-            } else if (d.__metaExtForward === 'portMsg' && activePorts[d.a]) {
-              try { activePorts[d.a].__deliverMsg(JSON.parse(d.b || 'null')); } catch(e){}
-            } else if (d.__metaExtForward === 'portDisc' && activePorts[d.a]) {
-              try { activePorts[d.a].__deliverDisconnect(); } catch(e){}
-            } else if (d.__metaExtForward === 'execScript') {
-              handleIncomingContentExec(d.a, d.b, d.c);
-            }
+            handleMetaExtForwardEvent(d);
             for (var k = 0; k < window.frames.length; k++) {
               try { window.frames[k].postMessage(d, '*'); } catch(e){}
             }
           });
+          if (window !== window.top && SLOT_IDX >= 0 && G && typeof G.pollEvents === 'function') {
+            var lastPollEvSeq = (typeof G.getLatestEventSeq === 'function') ? Number(G.getLatestEventSeq(SLOT_IDX) || 0) : 0;
+            setInterval(function() {
+              try {
+                var rawEvs = G.pollEvents(SLOT_IDX, lastPollEvSeq);
+                if (!rawEvs || rawEvs === '[]') return;
+                var evList = JSON.parse(rawEvs);
+                if (!Array.isArray(evList)) return;
+                for (var ei = 0; ei < evList.length; ei++) {
+                  var evObj = evList[ei];
+                  if (evObj && Number(evObj.seq || 0) > lastPollEvSeq) {
+                    lastPollEvSeq = Number(evObj.seq);
+                  }
+                  handleMetaExtForwardEvent(evObj);
+                }
+              } catch(_){}
+            }, 120);
+          }
         }
 
         window.__userExtResolve = function(id, json) {
@@ -2492,6 +2845,16 @@ class ExtensionInjectionHelper(
           } catch(e){}
         };
 
+        window.__userExtNotifySubframeNav = function(tabId, frameId, url) {
+          try {
+            var navDetails = { tabId: tabId, url: url || '', frameId: frameId, parentFrameId: 0, timeStamp: Date.now() };
+            for (var j = 0; j < webNavBeforeListeners.length; j++) try { webNavBeforeListeners[j](navDetails); } catch(e){}
+            for (var k = 0; k < webNavCommittedListeners.length; k++) try { webNavCommittedListeners[k](navDetails); } catch(e){}
+            for (var m = 0; m < webNavDomListeners.length; m++) try { webNavDomListeners[m](navDetails); } catch(e){}
+            for (var n = 0; n < webNavCompletedListeners.length; n++) try { webNavCompletedListeners[n](navDetails); } catch(e){}
+          } catch(e){}
+        };
+
         window.__userExtDispatch = function(reqId, fromSlot, msgJson, retryAttempt, senderUrl, explicitFrameId) {
           var msg = JSON.parse(msgJson || "{}");
           var replied = false;
@@ -2519,23 +2882,22 @@ class ExtensionInjectionHelper(
             url: senderUrl || tabUrl || '',
             origin: origin,
             frameId: resolvedFrameId,
-            tab: {
-              id: Number(fromSlot) >= 0 ? Number(fromSlot) + 1000 : 1000,
+            tab: Number(fromSlot) >= 0 ? {
+              id: Number(fromSlot) + 1000,
               windowId: 1,
-              index: Number(fromSlot) >= 0 ? Number(fromSlot) : 0,
+              index: Number(fromSlot),
               active: true,
               url: tabUrl || senderUrl || ''
-            }
+            } : undefined
           };
-          var anyAsync = false;
+          var returnedTrue = false;
           var promises = [];
           for (var i = 0; i < listeners.length; i++) {
             try {
               var r = listeners[i](msg, sender, sendResponse);
               if (r === true) {
-                anyAsync = true;
+                returnedTrue = true;
               } else if (r && typeof r.then === 'function') {
-                anyAsync = true;
                 promises.push(Promise.resolve(r).then(function(val){
                   if (val !== undefined && !replied) sendResponse(val);
                 }, function(){}));
@@ -2546,12 +2908,12 @@ class ExtensionInjectionHelper(
           }
           if (promises.length > 0) {
             Promise.all(promises).then(function(){
-              if (!replied) {
+              if (!replied && !returnedTrue) {
                 replied = true;
                 if (B && B.replyFromBackground) B.replyFromBackground(Number(fromSlot), String(reqId), '__NO_HANDLER__');
               }
             });
-          } else if (!anyAsync && !replied) {
+          } else if (!returnedTrue && !replied) {
             replied = true;
             if (B && B.replyFromBackground) {
               B.replyFromBackground(Number(fromSlot), String(reqId), '__NO_HANDLER__');
@@ -2592,17 +2954,36 @@ class ExtensionInjectionHelper(
                 xhr.open('GET', u, false);
                 xhr.send(null);
                 if (xhr.status >= 200 && xhr.status < 400 && xhr.responseText) {
-                  var preamble =
+                  var sharedPreamble =
                     'self.__EXT_ID=' + JSON.stringify(wExtId) + ';' +
                     'self.__EXT_BASE_URL=' + JSON.stringify(baseDir) + ';' +
                     'self.__EXT_ORIGIN=' + JSON.stringify('https://ext-' + wExtId + '.local') + ';' +
                     'self.chrome=self.chrome||{runtime:{id:self.__EXT_ID,getURL:function(p){return self.__EXT_ORIGIN+"/"+String(p||"").replace(/^\\/+/,"");}}};' +
                     'self.browser=self.browser||self.chrome;' +
+                    'var _origFetch=self.fetch;self.fetch=function(inp,ini){var ru=typeof inp==="string"?inp:((inp&&inp.url)||(inp&&inp.href)||"");var nu=String(ru).replace(/^(?:chrome|moz)-extension:\\/\\/[^\\/]+\\//i,self.__EXT_ORIGIN+"/");if(nu&&nu.indexOf("://")<0&&nu.indexOf("data:")!==0&&nu.indexOf("blob:")!==0){try{nu=new URL(nu,self.__EXT_BASE_URL).href;}catch(_){}}if(nu!==ru){if(typeof Request!=="undefined"&&inp instanceof Request)return _origFetch(new Request(nu,inp),ini);return _origFetch(nu,ini);}return _origFetch(inp,ini);};' +
+                    'if(typeof self.XMLHttpRequest==="function"){var _origXhrOpen=self.XMLHttpRequest.prototype.open;self.XMLHttpRequest.prototype.open=function(mth,ru){var s=String(ru||"").replace(/^(?:chrome|moz)-extension:\\/\\/[^\\/]+\\//i,self.__EXT_ORIGIN+"/");if(s&&s.indexOf("://")<0&&s.indexOf("data:")!==0&&s.indexOf("blob:")!==0){try{s=new URL(s,self.__EXT_BASE_URL).href;}catch(_){}}var a=Array.prototype.slice.call(arguments);a[1]=s;return _origXhrOpen.apply(this,a);};}';
+                  var classicImportShim =
                     'var _origImport=typeof self.importScripts==="function"?self.importScripts.bind(self):null;' +
-                    'self.importScripts=function(){for(var i=0;i<arguments.length;i++){var raw=String(arguments[i]||"").replace(/^(?:chrome|moz)-extension:\\/\\/[^\\/]+\\//i,self.__EXT_ORIGIN+"/");var resolved=raw.indexOf("://")>=0?raw:new URL(raw,self.__EXT_BASE_URL).href;if(resolved.indexOf(self.__EXT_ORIGIN)===0){var x=new XMLHttpRequest();x.open("GET",resolved,false);x.send(null);if(x.status>=200&&x.status<400&&x.responseText)(0,eval)(x.responseText);}else if(_origImport){_origImport(resolved);}}};' +
-                    'var _origFetch=self.fetch;self.fetch=function(inp,ini){var ru=typeof inp==="string"?inp:((inp&&inp.url)||(inp&&inp.href)||"");var nu=String(ru).replace(/^(?:chrome|moz)-extension:\\/\\/[^\\/]+\\//i,self.__EXT_ORIGIN+"/");if(nu&&nu.indexOf("://")<0&&nu.indexOf("data:")!==0&&nu.indexOf("blob:")!==0){try{nu=new URL(nu,self.__EXT_BASE_URL).href;}catch(_){}}if(nu!==ru){if(typeof Request!=="undefined"&&inp instanceof Request)return _origFetch(new Request(nu,inp),ini);return _origFetch(nu,ini);}return _origFetch(inp,ini);};\n';
+                    'self.importScripts=function(){for(var i=0;i<arguments.length;i++){var raw=String(arguments[i]||"").replace(/^(?:chrome|moz)-extension:\\/\\/[^\\/]+\\//i,self.__EXT_ORIGIN+"/");var resolved=raw.indexOf("://")>=0?raw:new URL(raw,self.__EXT_BASE_URL).href;if(resolved.indexOf(self.__EXT_ORIGIN)===0){var x=new XMLHttpRequest();x.open("GET",resolved,false);x.send(null);if(x.status>=200&&x.status<400&&x.responseText)(0,eval)(x.responseText);}else if(_origImport){_origImport(resolved);}}};';
                   var isMod = options && options.type === 'module';
-                  var workerSrc = isMod ? xhr.responseText : (preamble + xhr.responseText);
+                  var workerSrc;
+                  if (isMod) {
+                    var resolveModSpec = function(spec) {
+                      var s = String(spec || '').replace(/^(?:chrome|moz)-extension:\/\/[^/]+\//i, 'https://ext-' + wExtId + '.local/');
+                      if (s.indexOf('./') === 0 || s.indexOf('../') === 0 || s.indexOf('/') === 0) {
+                        try { return new URL(s, u).href; } catch(_){}
+                      }
+                      return s;
+                    };
+                    var modBody = xhr.responseText
+                      .replace(/(\b(?:import|export)\b[^'"\n;]*?\bfrom\s*['"])([^'"]+)(['"])/g, function(_, p1, sp, p3){ return p1 + resolveModSpec(sp) + p3; })
+                      .replace(/(\bimport\s*['"])([^'"]+)(['"])/g, function(_, p1, sp, p3){ return p1 + resolveModSpec(sp) + p3; })
+                      .replace(/(\bimport\s*\(\s*['"])([^'"]+)(['"]\s*\))/g, function(_, p1, sp, p3){ return p1 + resolveModSpec(sp) + p3; })
+                      .replace(/\bimport\.meta\.url\b/g, JSON.stringify(u));
+                    workerSrc = sharedPreamble + '\n' + modBody;
+                  } else {
+                    workerSrc = sharedPreamble + classicImportShim + '\n' + xhr.responseText;
+                  }
                   var blobUrl = URL.createObjectURL(new Blob([workerSrc], { type: 'application/javascript' }));
                   return new OrigWorker(blobUrl, options);
                 }
@@ -2619,6 +3000,11 @@ class ExtensionInjectionHelper(
             claim: function(){ return Promise.resolve(); }
           };
           self.skipWaiting = self.skipWaiting || function(){ return Promise.resolve(); };
+          self.registration = self.registration || {
+            scope: 'https://ext-' + EXT_ID + '.local/',
+            active: { state: 'activated' },
+            update: function(){ return Promise.resolve(); }
+          };
         }
 
         function rewriteFetchInput(input, normUrl, rawUrl) {
@@ -2929,31 +3315,83 @@ class ExtensionInjectionHelper(
           get: doStorageGet,
           set: doStorageSet,
           remove: doStorageRemove,
-          clear: doStorageClear
+          clear: doStorageClear,
+          getKeys: function(cb) {
+            return doStorageGet(null, null).then(function(all){
+              var ks = Object.keys(all || {});
+              if (typeof cb === 'function') setTimeout(function(){ cb(ks); }, 0);
+              return ks;
+            });
+          },
+          getBytesInUse: function(keys, cb) {
+            if (typeof keys === 'function') { cb = keys; keys = null; }
+            return doStorageGet(keys, null).then(function(obj){
+              var n = JSON.stringify(obj || {}).length;
+              if (typeof cb === 'function') setTimeout(function(){ cb(n); }, 0);
+              return n;
+            });
+          }
         };
 
+        function doSessionGet(keys, cb) {
+          if (typeof keys === 'function') { cb = keys; keys = null; }
+          var r = {};
+          try {
+            var kArg = keys == null ? 'null' : JSON.stringify(typeof keys === 'string' ? [keys] : keys);
+            var raw = (B && B.sessionStorageGet) ? B.sessionStorageGet(kArg) : (G && G.sessionStorageGet ? G.sessionStorageGet(EXT_ID, kArg) : '{}');
+            r = JSON.parse(raw || '{}');
+          } catch(e){}
+          if (typeof cb === 'function') setTimeout(function(){ cb(r); }, 0);
+          return Promise.resolve(r);
+        }
+
         var sessionArea = {
-          get: function(keys, cb) {
-            if (typeof keys === 'function') { cb = keys; keys = null; }
-            var r = {};
-            if (keys == null) r = Object.assign({}, memSessionStore);
-            else if (typeof keys === 'string') { if (keys in memSessionStore) r[keys] = memSessionStore[keys]; }
-            else if (Array.isArray(keys)) keys.forEach(function(k){ if (k in memSessionStore) r[k] = memSessionStore[k]; });
-            else if (typeof keys === 'object') Object.keys(keys).forEach(function(k){ r[k] = (k in memSessionStore) ? memSessionStore[k] : keys[k]; });
-            if (typeof cb === 'function') setTimeout(function(){ cb(r); }, 0);
-            return Promise.resolve(r);
-          },
+          get: doSessionGet,
           set: function(obj, cb) {
-            Object.assign(memSessionStore, obj || {});
+            try {
+              var payload = JSON.stringify(obj || {});
+              if (B && B.sessionStorageSet) B.sessionStorageSet(payload);
+              else if (G && G.sessionStorageSet) G.sessionStorageSet(EXT_ID, payload);
+            } catch(e){}
             if (typeof cb === 'function') setTimeout(function(){ cb(); }, 0);
             return Promise.resolve();
           },
           remove: function(keys, cb) {
-            (Array.isArray(keys) ? keys : [keys]).forEach(function(k){ delete memSessionStore[k]; });
+            try {
+              var arr = JSON.stringify(Array.isArray(keys) ? keys : [keys]);
+              if (B && B.sessionStorageRemove) B.sessionStorageRemove(arr);
+              else if (G && G.sessionStorageRemove) G.sessionStorageRemove(EXT_ID, arr);
+            } catch(e){}
             if (typeof cb === 'function') setTimeout(function(){ cb(); }, 0);
             return Promise.resolve();
           },
-          clear: function(cb) { memSessionStore = {}; if (typeof cb === 'function') cb(); return Promise.resolve(); }
+          clear: function(cb) {
+            try {
+              if (B && B.sessionStorageClear) B.sessionStorageClear();
+              else if (G && G.sessionStorageClear) G.sessionStorageClear(EXT_ID);
+            } catch(e){}
+            if (typeof cb === 'function') setTimeout(function(){ cb(); }, 0);
+            return Promise.resolve();
+          },
+          setAccessLevel: function(opts, cb) {
+            if (typeof cb === 'function') setTimeout(function(){ cb(); }, 0);
+            return Promise.resolve();
+          },
+          getKeys: function(cb) {
+            return doSessionGet(null, null).then(function(all){
+              var ks = Object.keys(all || {});
+              if (typeof cb === 'function') setTimeout(function(){ cb(ks); }, 0);
+              return ks;
+            });
+          },
+          getBytesInUse: function(keys, cb) {
+            if (typeof keys === 'function') { cb = keys; keys = null; }
+            return doSessionGet(keys, null).then(function(obj){
+              var n = JSON.stringify(obj || {}).length;
+              if (typeof cb === 'function') setTimeout(function(){ cb(n); }, 0);
+              return n;
+            });
+          }
         };
 
         function sendMsgImpl(a, b, c) {
@@ -3112,7 +3550,43 @@ class ExtensionInjectionHelper(
               else if (B && B.portConnectFromBg) B.portConnectFromBg(portId, portName, sUrl);
               return port;
             },
-            sendMessage: sendMsgImpl
+            sendMessage: sendMsgImpl,
+            getContexts: function(filter, cb) {
+              if (typeof filter === 'function') { cb = filter; filter = {}; }
+              var f = filter || {};
+              var list = [];
+              if (manifestData && manifestData.background) {
+                list.push({
+                  contextType: 'BACKGROUND',
+                  contextId: 'bg_' + EXT_ID,
+                  documentUrl: 'https://ext-' + EXT_ID + '.local/background.html'
+                });
+              }
+              if (B && B.hasOffscreen && B.hasOffscreen()) {
+                list.push({
+                  contextType: 'OFFSCREEN_DOCUMENT',
+                  contextId: 'offscreen_' + EXT_ID,
+                  documentUrl: 'https://ext-' + EXT_ID + '.local/offscreen.html'
+                });
+              }
+              if (Array.isArray(f.contextTypes)) {
+                list = list.filter(function(c){ return f.contextTypes.indexOf(c.contextType) >= 0; });
+              }
+              if (typeof cb === 'function') setTimeout(function(){ cb(list); }, 0);
+              return Promise.resolve(list);
+            },
+            setUninstallURL: function(url, cb) { if (typeof cb === 'function') cb(); return Promise.resolve(); },
+            getPlatformInfo: function(cb) {
+              var info = { os: 'android', arch: 'arm64', nacl_arch: 'arm' };
+              if (typeof cb === 'function') cb(info);
+              return Promise.resolve(info);
+            },
+            openOptionsPage: function(cb) { if (typeof cb === 'function') cb(); return Promise.resolve(); },
+            reload: function() {},
+            onSuspend: noopEvent(),
+            onUpdateAvailable: noopEvent(),
+            onMessageExternal: noopEvent(),
+            onConnectExternal: noopEvent()
           },
           storage: {
             __isMetaExtShim: true,
@@ -3120,6 +3594,7 @@ class ExtensionInjectionHelper(
             sync: storageArea,
             managed: storageArea,
             session: sessionArea,
+            AccessLevel: { TRUSTED_AND_UNTRUSTED_CONTEXTS: 'TRUSTED_AND_UNTRUSTED_CONTEXTS', TRUSTED_CONTEXTS: 'TRUSTED_CONTEXTS' },
             onChanged: makeEvent(storageListeners)
           },
           tabs: {
@@ -3130,6 +3605,12 @@ class ExtensionInjectionHelper(
                 if (typeof cb === 'function') cb(t);
                 return t;
               });
+            },
+            getCurrent: function(cb){
+              var s = SLOT_IDX >= 0 ? SLOT_IDX : 0;
+              var t = { id: 1000 + s, windowId: 1, index: s, active: true, url: location.href };
+              if (typeof cb === 'function') cb(t);
+              return Promise.resolve(t);
             },
             sendMessage: function(tabId, msg, optsOrCb, maybeCb){
               var opts = (optsOrCb && typeof optsOrCb === 'object') ? optsOrCb : {};
@@ -3159,11 +3640,16 @@ class ExtensionInjectionHelper(
               });
             },
             connect: function(tabId, opts){
+              var tId = Number(tabId) || 1000;
+              var sIdx = tId >= 1000 ? (tId - 1000) % 4 : 0;
               var portId = 'pt_${safeSuffix}_' + (seq++);
               var portName = (opts && opts.name) || 'tabPort';
-              var port = createLocalPortObj(portId, portName, { id: EXT_ID, tab: { id: Number(tabId) || 1000 } }, false);
-              if (G && G.portConnect) G.portConnect(EXT_ID, SLOT_IDX, portId, portName, String(location.href || ''));
-              else if (B && B.portConnectFromBg) B.portConnectFromBg(portId, portName, String(location.href || ''));
+              var frameId = (opts && opts.frameId !== undefined && opts.frameId !== null) ? Number(opts.frameId) : -1;
+              var tabUrl = (B && B.getTabUrl) ? B.getTabUrl(sIdx) : String(location.href || '');
+              var port = createLocalPortObj(portId, portName, { id: EXT_ID, tab: { id: tId, windowId: 1, index: sIdx, url: tabUrl } }, true);
+              if (B && typeof B.portConnectToTab === 'function') {
+                B.portConnectToTab(sIdx, portId, portName, frameId, String(location.href || ''));
+              }
               return port;
             },
             create: function(opts, cb){ var t = { id: 1000, url: (opts && opts.url) || 'about:blank', active: true }; if (cb) cb(t); return Promise.resolve(t); },
@@ -3173,10 +3659,27 @@ class ExtensionInjectionHelper(
             onUpdated: makeEvent(tabUpdatedListeners),
             onRemoved: noopEvent(),
             onCreated: noopEvent(),
-            onActivated: noopEvent()
+            onActivated: noopEvent(),
+            onReplaced: noopEvent()
           },
           offscreen: {
-            Reason: { DOM_PARSER: 'DOM_PARSER', DOM_SCRAPING: 'DOM_SCRAPING', AUDIO_PLAYBACK: 'AUDIO_PLAYBACK', BLOBS: 'BLOBS', WORKERS: 'WORKERS' },
+            Reason: {
+              DOM_PARSER: 'DOM_PARSER',
+              DOM_SCRAPING: 'DOM_SCRAPING',
+              AUDIO_PLAYBACK: 'AUDIO_PLAYBACK',
+              BLOBS: 'BLOBS',
+              WORKERS: 'WORKERS',
+              IFRAME_SCRIPTING: 'IFRAME_SCRIPTING',
+              LOCAL_STORAGE: 'LOCAL_STORAGE',
+              CLIPBOARD: 'CLIPBOARD',
+              WEB_RTC: 'WEB_RTC',
+              MATCH_MEDIA: 'MATCH_MEDIA',
+              TESTING: 'TESTING',
+              USER_MEDIA: 'USER_MEDIA',
+              DISPLAY_MEDIA: 'DISPLAY_MEDIA',
+              GEOLOCATION: 'GEOLOCATION',
+              BATTERY_STATUS: 'BATTERY_STATUS'
+            },
             hasDocument: function(cb){
               var has = B && B.hasOffscreen ? Boolean(B.hasOffscreen()) : false;
               if (typeof cb === 'function') cb(has);
@@ -3326,7 +3829,19 @@ class ExtensionInjectionHelper(
             onCommitted: makeEvent(webNavCommittedListeners),
             onCompleted: makeEvent(webNavCompletedListeners),
             onDOMContentLoaded: makeEvent(webNavDomListeners),
-            getAllFrames: function(d, cb){ if (cb) cb([{ frameId: 0, url: location.href }]); return Promise.resolve([{ frameId: 0, url: location.href }]); }
+            getAllFrames: function(d, cb){
+              var tId = Number((d && d.tabId) || 1000);
+              var sIdx = tId >= 1000 ? (tId - 1000) % 4 : 0;
+              var res = [{ frameId: 0, parentFrameId: -1, url: (B && B.getTabUrl) ? (B.getTabUrl(sIdx) || location.href) : location.href }];
+              if (B && typeof B.getAllFrames === 'function') {
+                try {
+                  var parsed = JSON.parse(B.getAllFrames(tId) || '[]');
+                  if (Array.isArray(parsed) && parsed.length > 0) res = parsed;
+                } catch(_){}
+              }
+              if (typeof cb === 'function') cb(res);
+              return Promise.resolve(res);
+            }
           },
           webRequest: {
             onBeforeRequest: noopEvent(),
@@ -3337,7 +3852,10 @@ class ExtensionInjectionHelper(
           declarativeNetRequest: {
             updateDynamicRules: function(o, cb){ if (cb) cb(); return Promise.resolve(); },
             getDynamicRules: function(cb){ if (cb) cb([]); return Promise.resolve([]); },
-            updateSessionRules: function(o, cb){ if (cb) cb(); return Promise.resolve(); }
+            updateSessionRules: function(o, cb){ if (cb) cb(); return Promise.resolve(); },
+            getSessionRules: function(cb){ if (cb) cb([]); return Promise.resolve([]); },
+            updateEnabledRulesets: function(o, cb){ if (cb) cb(); return Promise.resolve(); },
+            getEnabledRulesets: function(cb){ if (cb) cb([]); return Promise.resolve([]); }
           },
           i18n: { getMessage: function(k){ return k; }, getUILanguage: function(){ return 'en-US'; } }
         };

@@ -332,6 +332,7 @@ class TabRuntimeBridge(
               val safeUrl = url.orEmpty()
               tabUrls.set(slotIndex, safeUrl)
               tabStatuses.set(slotIndex, "loading")
+              extHelper.clearSlotFrames(slotIndex)
               extHelper.updateSlotMeta(slotIndex, url = safeUrl, status = "loading")
               extHelper.notifyTabUpdated(slotIndex, "loading", safeUrl)
               updateSlotState(slotIndex) {
